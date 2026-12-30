@@ -1,0 +1,267 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import type { Harness } from "./api";
+import { capture, createCheckout, dependencyInputs, integrate, repository } from "./checkout";
+import { stopContainer, type RuntimeImage } from "./container";
+import { projectImage } from "./images";
+import { lockFile, processAlive, project, read, savePrivate } from "./store";
+import { CheckFailed, projectChecks, verifier } from "./verify";
+
+type Repo = Awaited<ReturnType<typeof repository>>;
+type Policy = "verified" | "manual" | "never";
+interface Settings { policy: Policy; verify?: string; scope?: string }
+export interface Batch { id: string; size: number }
+export interface Job {
+	id: string;
+	dir: string;
+	repo: Repo;
+	harness: Harness;
+	image?: RuntimeImage;
+	owner: string;
+	agent?: string;
+	batch?: Batch;
+	pid: number;
+	policy: Policy;
+	stage: "running" | "idle" | "ready" | "checks-failed" | "blocked" | "interrupted" | "merged";
+	files: string[];
+	reason?: string;
+	tip?: string;
+}
+
+const valid = /^[0-9a-f]{16}$/;
+
+function settings(root: string) {
+	return read<Settings>(join(project(root), "settings.json")) ?? { policy: "verified" };
+}
+
+// Hold only while reserving a job or integrating; workers execute concurrently.
+function locked<T>(root: string, action: () => Promise<T>) {
+	return lockFile(join(project(root), "integration.lock"), 360, action);
+}
+
+function save(job: Job) { savePrivate(join(job.dir, "job.json"), job); }
+function load(root: string, id: string) {
+	if (!valid.test(id)) throw new Error("Use the full work ID from /omni status");
+	const dir = join(project(root), id);
+	const job = read<Job>(join(dir, "job.json"));
+	if (!job) return;
+	if (job.dir !== dir || job.id !== id || realpathSync(dir) !== dir || job.repo.root !== root) throw new Error("Invalid Omnigent work record");
+	return job;
+}
+
+function list(root: string) {
+	return readdirSync(project(root)).filter(id => valid.test(id)).flatMap(id => load(root, id) ?? []);
+}
+
+function alive(job: Job) {
+	return job.stage === "running" && processAlive(job.pid);
+}
+
+function approved(repo: Repo, requested?: string) {
+	if (!requested) return repo.scope;
+	const dir = realpathSync(resolve(repo.root, requested));
+	const below = relative(join(repo.root, repo.scope), dir);
+	if (below === ".." || below.startsWith("../") || !statSync(dir).isDirectory()) throw new Error("Approved path must be inside the OMP workspace");
+	return relative(repo.root, dir) || ".";
+}
+
+export async function beginJob(cwd: string, owner: string, harness: Harness, options: {
+	previous?: string; pending?: boolean; agent?: string; batch?: Batch; readOnly?: boolean;
+} = {}) {
+	const repo = await repository(cwd);
+	const { job, fresh, feedback } = await locked(repo.root, async () => {
+		const config = settings(repo.root);
+		repo.scope = approved(repo, config.scope);
+		const all = list(repo.root);
+		if (all.some(j => j.owner === owner && alive(j))) throw new Error("This Omnigent worker is already active");
+		const prior = all.find(j => j.id === options.previous && j.owner === owner);
+		if (prior && ["running", "interrupted"].includes(prior.stage) && !options.pending) {
+			throw new Error(`Interrupted worker ${prior.id}. Inspect /omni status, then discard or /omni detach before new work.`);
+		}
+		// Never move an in-flight turn or retained edits to a new image. An idle
+		// session can start fresh after a sandbox upgrade or project rebuild.
+		const retainedImage = prior?.harness === harness && (options.pending || !["idle", "merged"].includes(prior.stage));
+		const image = harness !== "claude-native" ? undefined : retainedImage ? prior!.image : await projectImage(repo);
+		const reusable = prior && prior.stage !== "merged" && prior.harness === harness && prior.repo.scope === repo.scope &&
+			prior.repo.branch === repo.branch && (prior.repo.base === repo.base || prior.stage !== "idle") && !options.readOnly &&
+			prior.image?.name === image?.name;
+		if (options.pending && !reusable) throw new Error("Cannot recover the private checkout for an unconfirmed dispatch. Do not repeat it.");
+		if (prior && !reusable && prior.stage !== "merged" && prior.stage !== "idle") {
+			throw new Error(`Work ${prior.id} is still isolated. Merge, discard or /omni detach first.`);
+		}
+		const id = reusable ? prior.id : randomUUID().replaceAll("-", "").slice(0, 16);
+		const dir = join(project(repo.root), id);
+		if (!reusable) {
+			mkdirSync(dir, { mode: 0o700 });
+			mkdirSync(join(dir, "attachments"), { mode: 0o700 });
+		}
+		const retained = reusable && prior.stage !== "idle" ? prior : undefined;
+		const policy = retained && retained.policy !== "verified" ? retained.policy : config.policy;
+		const job: Job = { id, dir, repo: reusable ? prior.repo : repo, owner, harness, image, policy: options.readOnly ? "never" : policy,
+			agent: options.agent, batch: retained?.batch ?? options.batch, stage: "running", pid: process.pid, files: [] };
+		save(job);
+		return { job, fresh: !reusable, feedback: retained?.stage === "checks-failed" ? retained.reason : undefined };
+	});
+	try {
+		if (fresh) {
+			await createCheckout(job.repo, job.dir);
+			// Never rewrite on resume. GC compares inode change times (including
+			// ignored files and .git) to this pre-dispatch marker outside the VM.
+			savePrivate(join(job.dir, "origin.json"), job);
+		}
+		const path = join(job.dir, "work", job.repo.scope);
+		if (realpathSync(path) !== path || !statSync(path).isDirectory()) throw new Error("Missing or unsafe approved path in the pinned checkout");
+		return { job, fresh, path, feedback };
+	} catch (error) {
+		if (fresh) rmSync(job.dir, { recursive: true, force: true });
+		else interruptJob(job, error);
+		throw error;
+	}
+}
+
+function reason(error: unknown) {
+	return (error instanceof Error ? error.message : "Worker interrupted").replaceAll(/[\x00-\x1f\x7f-\x9f]/g, " ").slice(0, 1100);
+}
+
+export function interruptJob(job: Job, error: unknown) {
+	if (job.stage !== "running") return;
+	job.stage = "interrupted";
+	job.reason = reason(error);
+	save(job);
+}
+
+async function remove(job: Job) {
+	if (job.harness === "claude-native") await stopContainer(job.id, true);
+	rmSync(job.dir, { recursive: true, force: true });
+}
+
+async function publish(jobs: Job[], config: Settings, signal: AbortSignal) {
+	const [{ repo }] = jobs;
+	let tip: string;
+	try {
+		const claude = jobs.filter(j => j.harness === "claude-native");
+		const image = claude[0]?.image;
+		if (claude.some(j => j.image?.name !== image?.name)) throw new Error("Workers used different project images. Verify and merge separately.");
+		if (!config.verify && jobs.some(j => j.files.includes("package.json"))) {
+			throw new Error("Package scripts changed. Set an independent /omni verify <command> before merging.");
+		}
+		tip = await integrate(jobs, async (root, checkSignal) => {
+			// Dependency changes must be checked in a clean environment, not
+			// against the previous lockfile's installed packages.
+			const use = image?.inputs && (await dependencyInputs(root, "HEAD")).key !== image.inputs ? undefined : image;
+			const command = config.verify || await projectChecks(repo.root, repo.base, use?.automatic);
+			if (!command) throw new Error("No verification command. Set /omni verify <command>, then use /omni merge <id>.");
+			await verifier(command, claude.length > 0, use)(root, checkSignal);
+		}, signal);
+	} catch (error) {
+		for (const job of jobs) {
+			job.stage = error instanceof CheckFailed ? "checks-failed" : "blocked";
+			job.reason = reason(error);
+			save(job);
+		}
+		throw error;
+	}
+	const lines = [`Merged ${jobs.map(j => j.id).join(", ")} into ${repo.branch} at ${tip.slice(0, 12)} after verification.`];
+	for (const job of jobs) {
+		job.stage = "merged";
+		job.tip = tip;
+		delete job.reason;
+		save(job);
+		try { await remove(job); }
+		catch { lines.push(`Cleanup retained ${job.id}; use /omni cleanup.`); }
+	}
+	return lines.join("\n");
+}
+
+// Must be called only after the native owner has stopped. The worker can never
+// submit a path list, a command or a branch to this gate.
+export async function finishJob(job: Job, signal: AbortSignal, readOnly = false) {
+	signal.throwIfAborted();
+	job.files = await capture(job.repo, job.dir);
+	return locked(job.repo.root, async () => {
+		signal.throwIfAborted();
+		if (readOnly) {
+			if (job.files.length) throw new Error("Read-only Omnigent worker changed its private checkout; nothing merged");
+			await remove(job);
+			return;
+		}
+		job.stage = job.files.length ? "ready" : "idle";
+		save(job);
+		const config = settings(job.repo.root);
+		const batch = job.batch;
+		const peers = batch ? list(job.repo.root).filter(j => j.batch?.id === batch.id) : [job];
+		// A correction by one member must retest the whole failed candidate.
+		// Never treat a conflict, incomplete turn or cancellation as a test failure.
+		const ready = peers.filter(p => p.stage === "ready" || p.stage === "checks-failed");
+		if (!ready.length) return;
+		if (batch && (peers.length !== batch.size || peers.some(j => !["ready", "idle", "checks-failed"].includes(j.stage)))) {
+			return `Work ${job.id} isolated; waiting for the other workers. No partial merge.`;
+		}
+		if (config.policy !== "verified" || peers.some(j => j.policy !== "verified" || approved(j.repo, config.scope) !== j.repo.scope)) {
+			return `Work ${ready.map(j => j.id).join(", ")} retained. Inspect with /omni diff <id>.`;
+		}
+		return publish(ready, config, signal);
+	});
+}
+
+function describe(job: Job) {
+	const stage = job.stage === "running" && !alive(job) ? "interrupted" : job.stage;
+	const platform = job.harness === "claude-native" ? `Apple Container · omp-claude-${job.id} · ${job.image?.name ?? "previous image"}` : "agy · macOS";
+	return `${job.id}${job.agent ? ` (${job.agent})` : ""} · ${platform} · ${stage} · ${job.repo.branch}@${job.repo.base.slice(0, 10)} · ${job.repo.scope} · ${job.files.length} files${job.reason ? `\n${job.reason}` : ""}\n${join(job.dir, "work")}`;
+}
+
+export async function control(cwd: string, input: string, signal: AbortSignal) {
+	const repo = await repository(cwd);
+	const [action, ...rest] = input.trim().split(/\s+/);
+	const value = input.trim().slice(action.length).trim();
+	const root = repo.root;
+	if (action === "status") {
+		const config = settings(root);
+		return [`Worktrees · ${config.policy} · ${config.scope ?? repo.scope} · ${config.verify ? "custom checks" : "project checks"}`,
+			...list(root).map(describe)].join("\n");
+	}
+	return locked(root, async () => {
+		const config = settings(root);
+		if (action === "policy" || action === "scope" || action === "verify") {
+			if (!value) throw new Error(`Specify a value for /omni ${action}`);
+			if (action === "policy") {
+				if (value !== "verified" && value !== "manual" && value !== "never") throw new Error("Policy: verified, manual or never");
+				config.policy = value;
+			} else if (action === "scope") {
+				config.scope = value === "." ? undefined : approved(repo, resolve(cwd, value));
+			} else config.verify = value === "auto" ? undefined : value;
+			savePrivate(join(project(root), "settings.json"), config);
+			return `Saved ${action} for ${root}.`;
+		}
+		if (action === "cleanup") {
+			const all = list(root);
+			const done = all.filter(j => j.stage === "merged" || j.stage === "idle" &&
+				(!j.batch || !all.some(peer => peer.batch?.id === j.batch!.id && peer.stage !== "idle" && peer.stage !== "merged")));
+			for (const job of done) await remove(job);
+			return `Removed ${done.length} completed worktrees. Pending changes and interrupted jobs retained.`;
+		}
+		if (!rest.length || (action !== "merge" && rest.length !== 1) || new Set(rest).size !== rest.length) throw new Error(`Specify work ID${action === "merge" ? "s" : ""} from /omni status`);
+		const jobs = rest.map(id => {
+			const job = load(root, id);
+			if (!job || alive(job)) throw new Error(`Unknown or running work: ${id}`);
+			return job;
+		});
+		const job = jobs[0];
+		if (action === "discard") {
+			await remove(job);
+			return `Discarded ${job.id}.`;
+		}
+		if (action === "diff") {
+			if (job.stage === "interrupted" || job.stage === "running") throw new Error(`Unconfirmed work: inspect ${join(job.dir, "work")} before retrying or discarding.`);
+			if (!job.files.length) return "No pending changes.";
+			const path = join(job.dir, "changes.patch");
+			const patch = await Bun.file(path).slice(0, 24_000).text();
+			return `${path}\n${patch.replaceAll(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ")}${statSync(path).size > 24_000 ? "\n… full patch at path above" : ""}`;
+		}
+		if (action !== "merge" || config.policy === "never") throw new Error("Merging is disabled. Use /omni policy manual to enable explicit integration.");
+		if (jobs.some(j => !["ready", "checks-failed", "blocked"].includes(j.stage))) throw new Error("Only captured, completed work is eligible for integration");
+		for (const item of jobs) if (approved(repo, config.scope) !== item.repo.scope) throw new Error("The approved path has changed");
+		return publish(jobs, config, signal);
+	});
+}

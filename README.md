@@ -1,0 +1,36 @@
+# omp-omniagent
+
+Keep [Oh My Pi](https://omp.sh) as the orchestrator. Delegate ordinary named OMP tasks to Antigravity (`agy`) or Claude Code through [Omnigent](https://github.com/omnigent-ai/omnigent). Workers use native CLI subscriptions, not an Anthropic or Gemini API key. Each task runs in a private Git checkout. Claude runs only in an Apple Container; AGY runs on the Mac and **is not filesystem-sandboxed**.
+
+## Install
+
+For Apple silicon Macs. Tested with macOS 26, OMP 19.9, Bun 1.3, Omnigent 0.27.0 and Apple Container 1.4. You need Git, Bun, uv and at least one native CLI. Use a trusted Git repository with a commit and a branch. No changes to `AGENTS.md`, OMP settings or user agent files are required.
+
+```sh
+uv tool install --python 3.12 'omnigent==0.27.0'
+omp plugin install github:dinedal/omp-omniagent
+```
+
+Use the standard CLI locations (`~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`) and include them in `PATH`. Set up the harnesses you want:
+
+- **Antigravity:** install `agy` and `tmux`, then run `agy login` and `agy models`. Run `omni setup` to select subscription authentication if needed, then `omni start --server '' --no-open` for the local host on `127.0.0.1:6767`. Do not configure an API or gateway override.
+- **Claude Code:** use the default Mac Claude Code login (`claude auth login`, `claude auth status`), not a custom `CLAUDE_CONFIG_DIR`. Install [Apple Container](https://github.com/apple/container/releases) at `/usr/local/bin/container`, run `container system start`, then run **`/omni setup` inside OMP**. This builds the bundled Linux image locally, including Claude Code, uv and reverse-engineering tools. The first build is a large download. No Docker or source checkout is needed. The guest uses an inference relay, not a copy of your Mac login.
+
+Start a new OMP session in the project. Use `/omni doctor` to check each harness and `/omni models` to see the available workers. If only one harness is installed, the other can report unavailable.
+
+## Delegate
+
+Ask your usual OMP model:
+
+> Use the task tool with agent `omni-claude:medium`, named `Writer`, to implement the fix and run its tests. Wait for Writer and report the result.
+
+Use `omni-agy` for Gemini Neon Medium, `omni-claude` for Opus 5.6 Medium, or `omni-auto` to choose Claude **before dispatch** only when Gemini quota is confirmed exhausted. No submitted work is retried. The defaults are offered only when their target models exist. `/omni <model>` changes the current session's model; it does **not** delegate.
+
+- **Discovery:** the plugin reads `agy models` and Claude Code's native picker, including older selectable versions. It creates `omni-<family>` and Claude version pins such as `omni-opus55` or `omni-opus56` with the advertised efforts. Only Gemini coding models use AGY; its third-party models and orchestrator modes are excluded. A picker listing is not a guarantee of access: subscription and routing checks still apply at launch.
+- **Refresh:** models are checked on startup and at the next main turn after the 15-minute cache expires. `/omni refresh` forces a scan now. A successful list removes retired entries. A failed probe preserves that CLI's last known list. Generated roles live in the plugin's own `agents/` directory. Put personal overrides in your normal OMP agents directory, not the installed package.
+- **Observe:** `/omni status`, `/omni transcript Writer`, `/omni usage`. The orchestrator can call `omni_transcript` or read `history://Writer?detail=full`. To change a worker between turns, have OMP write `omni-sonnet:high` to `agent://Writer/model` or `medium` to `agent://Writer/effort`, then send the follow-up to `agent://Writer`.
+- **Review first:** `/omni policy manual` before delegating, then `/omni diff <work-id>` and `/omni merge <work-id>`. The default `verified` policy can merge automatically after checks. `/omni scope <dir>` narrows the writable project path for Claude. The rest of the committed repository is readable and outbound internet is allowed. `/omni image build` prepares project dependencies, distinct from `/omni setup`.
+
+For other controls run `/omni help`. To update, repeat `omp plugin install github:dinedal/omp-omniagent` and restart OMP. If the required Claude image changed, run `/omni setup` again. `omp plugin uninstall omp-omniagent` removes the plugin, not your retained work or container images.
+
+The plugin source is MIT licensed. Third-party CLIs, services and tools have their own terms and subscription limits.

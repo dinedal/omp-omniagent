@@ -1,0 +1,137 @@
+import type { SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { ProviderModelConfig } from "@oh-my-pi/pi-coding-agent";
+import { request, type Route } from "./api";
+import type { Pick } from "./pickers";
+import { claudeQuota, quota, requireAgySubscription, type Quota } from "./quota";
+
+type Depth = NonNullable<SimpleStreamOptions["reasoning"]>;
+export interface Profile {
+	id: string;
+	name: string;
+	levels: string[];
+	level?: string;
+	target: string;
+	pin: boolean;
+	fallback?: string;
+}
+
+function profile(id: string, pick: Pick, pin = false): Profile {
+	const low = ["helium", "haiku", "sonnet"].includes(pick.family);
+	const preferred = low ? "low" : "medium";
+	const harness = pick.model.startsWith("gemini-") ? "Antigravity" : "Claude Code";
+	return { id, target: pick.model, pin, name: `${harness} · ${pick.label}${pin ? " (pinned)" : ""}`,
+		levels: pick.levels, level: pick.levels.includes(preferred) ? preferred : pick.levels[0] };
+}
+
+function providerModel({ id, name, levels, level }: Profile): ProviderModelConfig {
+	return {
+		id, name, reasoning: !!level,
+		thinking: level ? { mode: "effort", efforts: levels as Depth[], defaultLevel: level as Depth, requiresEffort: true } : undefined,
+		input: ["text", "image"], contextWindow: 128_000, maxTokens: 16_384,
+		// Native subscriptions report actual usage after the turn, not estimated API prices.
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	};
+}
+
+export function workerHelp(agent: string) {
+	return `Change only ${agent}: write agent://${agent}/model with an agent kind + optional effort, or agent://${agent}/effort with a level. Applies on its next native turn; no prompt sent.`;
+}
+
+// Only the routing policy is fixed. No alias may resurrect an absent native model.
+export function catalogFor(gemini: Pick[], claude: Pick[]) {
+	const entries = new Map<string, Profile>();
+	const neon = gemini.find(p => p.family === "neon");
+	const opus = claude.find(p => p.model === "claude-opus-5-6");
+	if (neon) entries.set("agy", profile("agy", neon));
+	if (opus) entries.set("claude", profile("claude", opus, !opus.primary));
+	if (neon && opus) {
+		const levels = neon.levels.filter(level => opus.levels.includes(level));
+		if (levels.length) entries.set("auto", { ...profile("auto", { ...neon, levels }, !opus.primary),
+			name: `${neon.label} → ${opus.label} on quota exhaustion`, fallback: opus.model });
+	}
+	for (const pick of [...gemini, ...claude]) {
+		if (!pick.primary) continue;
+		const taken = ["agy", "auto", "claude"].includes(pick.family) || entries.has(pick.family);
+		const id = taken ? pick.model : pick.family;
+		entries.set(id, profile(id, pick, id === "fable"));
+	}
+	for (const pick of claude) {
+		// The picker includes older versions in its overflow menu. Ignore the
+		// optional date for the short name, never for the native launch ID.
+		const version = pick.model.slice(`claude-${pick.family}-`.length).replace(/-\d{8}$/, "");
+		const short = pick.family + version.replaceAll("-", "");
+		const id = entries.has(short) ? pick.model.slice("claude-".length) : short;
+		if (!entries.has(id)) entries.set(id, profile(id, pick, true));
+	}
+	const profiles = [...entries.values()];
+	function get(id: string) {
+		const entry = entries.get(id);
+		if (!entry) throw new Error(`Unknown Omnigent model: ${id}. Check /omni models or /omni refresh.`);
+		return entry;
+	}
+	// OMP's task tool and agent://.../model accept agent kinds, not provider IDs.
+	function selector(value: string) {
+		const [name, effort, extra] = value.trim().toLowerCase().replace(/^(?:omni-|omnigent\/)/, "").split(":");
+		const id = name === "open56" ? "opus56" : name;
+		const entry = entries.get(id);
+		if (!entry) return;
+		const role = `omni-${id}`;
+		if (extra !== undefined || effort !== undefined && !entry.levels.includes(effort)) {
+			if (!entry.level) throw new Error(`${role} has no adjustable effort. Use ${role} without a suffix.`);
+			throw new Error(`Use ${role}:<effort>. Supported: ${entry.levels.join(", ")}. Default: ${entry.level}.`);
+		}
+		return { id, role, effort, level: (effort ?? entry.level ?? "off") as Depth | "off", canonical: effort ? `${role}:${effort}` : role };
+	}
+	function effortFor(id: string, effort: string) {
+		const level = effort.trim().toLowerCase();
+		if (level === "auto") return level;
+		const choice = selector(`${id}:${level}`);
+		if (!choice) throw new Error(`No longer available: ${id}. Choose another worker model.`);
+		return choice.level;
+	}
+	const help = [
+		"Spawn with tasks[].agent = omni-<name>[:effort]. Use the returned task name (not the role) for controls.",
+		...profiles.map(m => `omni-${m.id} · ${m.name} · ${m.level ? `default ${m.level} · ${m.levels.join(", ")}` : "no effort control"}`),
+		profiles.length ? "OMP's parent ceiling and native limits apply; check the receipt." : "No native models found. Sign in to agy or Claude Code and run /omni refresh.",
+		workerHelp("Writer"),
+		'Use omni_transcript({agent:"Writer"}) for selected vs. native route. To continue, write the follow-up to agent://Writer when idle.',
+	].join("\n");
+	return { profiles, models: profiles.map(providerModel), get, selector, effortFor, help };
+}
+
+export function select(entry: Profile, effort: string | undefined, geminiQuota: Quota) {
+	const level = effort === "minimal" || effort === "off" ? (entry.level && "low") : effort ?? entry.level;
+	if (level && !entry.levels.includes(level)) throw new Error(`${entry.name} does not offer ${level} effort`);
+	let target = entry.target;
+	if (entry.fallback) {
+		if (geminiQuota.available === undefined) throw new Error("Cannot determine Gemini quota. Choose agy or claude explicitly.");
+		if (!geminiQuota.available) target = entry.fallback;
+	}
+	if (target.startsWith("gemini-") && geminiQuota.available === false) {
+		throw new Error("Gemini subscription quota exhausted. Select a Claude Code worker instead.");
+	}
+	return { target, level, pin: entry.pin && target.startsWith("claude-") };
+}
+
+export async function planRoute(entry: Profile, effort: string | undefined, signal: AbortSignal) {
+	const probe = entry.target.startsWith("gemini-") ? await quota(signal) : { windows: [] };
+	const choice = select(entry, effort, probe);
+	const harness: Route["harness"] = choice.target.startsWith("gemini-") ? "antigravity-native" : "claude-native";
+	return { ...choice, harness };
+}
+
+export async function routeFor({ target, level, pin }: ReturnType<typeof select>, host: string, signal: AbortSignal): Promise<Route> {
+	if (target.startsWith("gemini-")) {
+		await requireAgySubscription(signal);
+		return { harness: "antigravity-native", model: `${target}-${level}` };
+	}
+	if ((await claudeQuota()).available === false) throw new Error("Claude Code subscription quota exhausted");
+	const response = await request(`/hosts/${encodeURIComponent(host)}/harnesses/claude-native/model-options`, signal);
+	const { models } = await response.json() as { models: { id: string; model: string; source?: { kind: string } }[] };
+	// The guest advertises one subscription row per family, not the overflow
+	// menu. For a pin the live guest composer must confirm the exact ID too.
+	const match = models.some(row => row.source?.kind === "subscription" &&
+		(row.model === target || pin && target.startsWith(`claude-${row.id}-`) && row.model.startsWith(`claude-${row.id}-`)));
+	if (!match) throw new Error(`No subscription-backed ${target} on this host`);
+	return { harness: "claude-native", model: target, effort: level };
+}

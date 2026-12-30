@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { beginJob, control, finishJob, interruptJob } from "../src/jobs";
+import { collect } from "../src/gc";
+import { lockFile, LockBusy, project, savePrivate, stateRoot, Store } from "../src/store";
+import { baseImage } from "../src/container";
+import { manageImage } from "../src/images";
+import { skillReader } from "../src/skills";
+import { symlinkSync } from "node:fs";
+
+const agy = "antigravity-native";
+const signal = () => AbortSignal.timeout(15_000);
+async function fixture(run: (root: string, action: (command: string) => Promise<string>) => Promise<void>) {
+	const dir = mkdtempSync(join(realpathSync(tmpdir()), "omp-jobs-"));
+	const root = join(dir, "repo");
+	const old = process.env.OMP_OMNIGENT_STATE_DIR;
+	process.env.OMP_OMNIGENT_STATE_DIR = join(dir, "state");
+	try {
+		mkdirSync(join(root, "lib"), { recursive: true });
+		writeFileSync(join(root, "lib/input"), "base\n");
+		const git = (...args: string[]) => execFileSync("/usr/bin/git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd: root,
+			env: { PATH: "/usr/bin:/bin", HOME: dir, GIT_CONFIG_NOSYSTEM: "1" } });
+		git("init", "-q", "-b", "main");
+		git("add", "lib/input");
+		git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture");
+		await run(root, command => control(root, command, signal()));
+	} finally {
+		if (old === undefined) delete process.env.OMP_OMNIGENT_STATE_DIR;
+		else process.env.OMP_OMNIGENT_STATE_DIR = old;
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+test("verified batches land once, only after both workers and an independent check pass", () => fixture(async (root, action) => {
+	await action("verify test -f first && test -f second && echo stray > generated");
+	const batch = { id: "combined", size: 2 };
+	const [one, two] = await Promise.all([beginJob(root, "a", agy, { batch }), beginJob(root, "b", agy, { batch })]);
+	assert.notEqual(one.path, two.path);
+	writeFileSync(join(one.path, "first"), "one");
+	writeFileSync(join(two.path, "second"), "two");
+	assert.match((await finishJob(one.job, signal()))!, /waiting/);
+	assert.equal(existsSync(join(root, "first")), false);
+	assert.match((await finishJob(two.job, signal()))!, /Merged/);
+	assert.equal(readFileSync(join(root, "first"), "utf8"), "one");
+	assert.equal(readFileSync(join(root, "second"), "utf8"), "two");
+	for (const path of [one.path, two.path, join(root, "generated")]) assert.equal(existsSync(path), false);
+}));
+
+test("failed gate, dirty checkout and missing check all preserve reviewable work; only successful retry lands", () => fixture(async (root, action) => {
+	const { job, path } = await beginJob(root, "author", agy);
+	writeFileSync(join(path, "lib/input"), "candidate\n");
+	await assert.rejects(finishJob(job, signal()), /No verification command/);
+	assert.match(await action(`diff ${job.id}`), /\+candidate/);
+	await action(`verify echo unsafe > '${root}/forbidden'`);
+	await assert.rejects(action(`merge ${job.id}`), /Verification failed/);
+	assert.equal(existsSync(join(root, "forbidden")), false);
+	assert.match(await action("status"), /checks-failed/);
+	await action("cleanup");
+	assert.equal(readFileSync(join(root, "lib/input"), "utf8"), "base\n");
+	writeFileSync(join(root, "lib/input"), "user\n");
+	await action("verify grep -qx candidate lib/input");
+	await assert.rejects(action(`merge ${job.id}`), /clean/);
+	assert.equal(readFileSync(join(root, "lib/input"), "utf8"), "user\n");
+	writeFileSync(join(root, "lib/input"), "base\n");
+	assert.match(await action(`merge ${job.id}`), /Merged/);
+	assert.equal(readFileSync(join(root, "lib/input"), "utf8"), "candidate\n");
+	await assert.rejects(action(`merge ${job.id}`), /Unknown/);
+}));
+
+test("the owning worker gets check feedback and one correction retests both retained patches", () => fixture(async (root, action) => {
+	await action("verify grep -qx fixed first && grep -qx ready second || { echo 'expected fixed + ready' >&2; exit 1; }");
+	const batch = { id: "correction", size: 2 };
+	const first = await beginJob(root, "a", agy, { batch });
+	const second = await beginJob(root, "b", agy, { batch });
+	writeFileSync(join(first.path, "first"), "wrong\n");
+	writeFileSync(join(second.path, "second"), "ready\n");
+	await finishJob(first.job, signal());
+	await assert.rejects(finishJob(second.job, signal()), /expected fixed/);
+	assert.equal(existsSync(join(root, "second")), false);
+	const retry = await beginJob(root, "a", agy, { previous: first.job.id });
+	assert.equal(retry.path, first.path);
+	assert.match(retry.feedback!, /expected fixed/);
+	writeFileSync(join(retry.path, "first"), "fixed\n");
+	assert.match((await finishJob(retry.job, signal()))!, /Merged/);
+	assert.equal(readFileSync(join(root, "first"), "utf8"), "fixed\n");
+	assert.equal(readFileSync(join(root, "second"), "utf8"), "ready\n");
+}));
+test("manual and never policies, scoped work, cancellation, concurrent ownership and discard", () => fixture(async (root, action) => {
+	await action("scope lib");
+	await action("policy manual");
+	await assert.rejects(action("scope .."), /inside/);
+	const { job, path } = await beginJob(root, "task", agy);
+	assert.equal(path, join(job.dir, "work/lib"));
+	await assert.rejects(beginJob(root, "task", agy), /already active/);
+	await assert.rejects(action(`discard ${job.id}`), /running/);
+	writeFileSync(join(path, "new"), "manual");
+	assert.match((await finishJob(job, signal()))!, /retained/);
+	assert.equal(existsSync(join(root, "lib/new")), false);
+	await action("policy never");
+	await assert.rejects(action(`merge ${job.id}`), /disabled/);
+	await action(`discard ${job.id}`);
+	assert.equal(existsSync(path), false);
+	const next = await beginJob(root, "other", agy);
+	writeFileSync(join(next.path, "unfinished"), "pending");
+	const abort = AbortSignal.abort(new Error("cancelled"));
+	await assert.rejects(finishJob(next.job, abort), /cancelled/);
+	interruptJob(next.job, abort.reason);
+	await action("cleanup");
+	assert.match(await action("status"), /cancelled/);
+	assert.equal(existsSync(join(root, "lib/unfinished")), false);
+	await action("policy verified");
+	await assert.rejects(action(`merge ${next.job.id}`), /Only captured/);
+	await assert.rejects(beginJob(root, "other", agy, { previous: next.job.id }), /Interrupted worker/);
+	await assert.rejects(action("discard ../repo"), /full work ID/);
+	await action(`discard ${next.job.id}`);
+}));
+
+test("a narrower approval or a failed peer prevents automatic publication", () => fixture(async (root, action) => {
+	await action("verify test -f other");
+	const task = await beginJob(root, "solo", agy);
+	writeFileSync(join(task.path, "other"), "no");
+	await action("scope lib");
+	assert.match((await finishJob(task.job, signal()))!, /retained/);
+	await assert.rejects(action(`merge ${task.job.id}`), /approved path/);
+	assert.equal(existsSync(join(root, "other")), false);
+	await action("scope .");
+	const batch = { id: "pending", size: 2 };
+	const first = await beginJob(root, "one", agy, { batch });
+	const second = await beginJob(root, "two", agy, { batch });
+	interruptJob(second.job, new Error("cancel"));
+	writeFileSync(join(first.path, "other"), "pending");
+	assert.match((await finishJob(first.job, signal()))!, /No partial merge/);
+	assert.equal(existsSync(join(root, "other")), false);
+}));
+
+const day = 86_400_000;
+async function completed(root: string, owner: string) {
+	const item = await beginJob(root, owner, agy);
+	const proc = Bun.spawn(["/usr/bin/true"]);
+	await proc.exited;
+	item.job.pid = proc.pid;
+	await finishJob(item.job, signal());
+	return item;
+}
+
+test("global GC respects live owners, project locks, age, dry-run and independent projects", () => fixture(async root => {
+	const other = join(dirname(root), "other");
+	execFileSync("/usr/bin/git", ["clone", "-q", "--no-local", "--", root, other]);
+	const a = await completed(root, "first");
+	const b = await completed(other, "second");
+	const live = await beginJob(root, "live", agy);
+	await finishJob(live.job, signal());
+	const now = Date.now() + 8 * day;
+	assert.equal((await collect({ now: now - 2 * day })).removed, 0);
+	const plan = await collect({ now, dryRun: true });
+	assert.equal(plan.removed, 2);
+	assert.ok(existsSync(a.path) && existsSync(b.path));
+	await lockFile(join(stateRoot(), "gc.lock"), 0, async () => {
+		await assert.rejects(collect({ now }), LockBusy);
+	});
+	await lockFile(join(dirname(a.job.dir), "integration.lock"), 0, async () => {
+		const pass = await collect({ now });
+		assert.ok(pass.notes.some(s => s.includes("busy")));
+		assert.ok(existsSync(a.path) && !existsSync(b.path));
+	});
+	assert.equal((await collect({ now })).removed, 1);
+	assert.equal((await collect({ now })).removed, 0);
+	assert.ok(!existsSync(a.path) && existsSync(live.path));
+}), 15000);
+
+test("global GC preserves post-capture edits, ignored data, index-only changes, batches and unsafe paths", () => fixture(async root => {
+	const edited = await completed(root, "edited");
+	writeFileSync(join(edited.path, "lib/input"), "not published");
+	const ignored = await completed(root, "ignored");
+	mkdirSync(join(ignored.path, ".git/info"), { recursive: true });
+	writeFileSync(join(ignored.path, ".git/info/exclude"), "notes");
+	writeFileSync(join(ignored.path, "notes"), "private");
+	const staged = await completed(root, "staged");
+	writeFileSync(join(staged.path, "lib/input"), "only in index");
+	execFileSync("/usr/bin/git", ["add", "lib/input"], { cwd: staged.path });
+	writeFileSync(join(staged.path, "lib/input"), "base\n");
+	const legacy = await completed(root, "legacy");
+	rmSync(join(legacy.job.dir, "origin.json"));
+	const store = new Store(root, "busy");
+	const pending = await completed(root, store.path);
+	store.save({ binding: { workspace: pending.path, id: "b".repeat(32), url: "local", host: "test",
+		route: { harness: agy, model: "helium" } }, work: { id: pending.job.id, source: root }, pending: { key: "sent" } });
+	const peer = await beginJob(root, "peer", agy, { batch: { id: "partial", size: 2 } });
+	peer.job.pid = staged.job.pid;
+	await finishJob(peer.job, signal());
+	symlinkSync(root, join(dirname(edited.job.dir), "eeeeeeeeeeeeeeee"));
+	const pass = await collect({ now: Date.now() + 8 * day });
+	assert.equal(pass.removed, 0);
+	assert.match(pass.notes.join("\n"), /unconfirmed dispatch/);
+	assert.match(pass.notes.join("\n"), /unfinished batch/);
+	assert.match(pass.notes.join("\n"), /unsafe job/);
+	assert.equal(readFileSync(join(edited.path, "lib/input"), "utf8"), "not published");
+	assert.equal(readFileSync(join(ignored.path, "notes"), "utf8"), "private");
+	assert.equal(execFileSync("/usr/bin/git", ["show", ":lib/input"], { cwd: staged.path, encoding: "utf8" }), "only in index");
+	assert.equal(readFileSync(join(root, "lib/input"), "utf8"), "base\n");
+}), 15000);
+
+test("a blocked patch survives collection even when the original checkout becomes clean", () => fixture(async (root, action) => {
+	await action("verify grep -qx candidate lib/input");
+	const { job, path } = await beginJob(root, "retained", agy);
+	const proc = Bun.spawn(["/usr/bin/true"]);
+	await proc.exited;
+	job.pid = proc.pid;
+	writeFileSync(join(path, "lib/input"), "candidate\n");
+	writeFileSync(join(root, "lib/input"), "local\n");
+	await assert.rejects(finishJob(job, signal()), /clean/);
+	writeFileSync(join(root, "lib/input"), "base\n");
+	const pass = await collect({ now: Date.now() + 20 * day });
+	assert.equal(pass.removed, 0);
+	assert.match(await action(`diff ${job.id}`), /\+candidate/);
+	assert.match(await action(`merge ${job.id}`), /Merged/);
+	assert.equal(readFileSync(join(root, "lib/input"), "utf8"), "candidate\n");
+}));
+
+test("image selection rejects stale manifests before allocating Claude work, not native agy", () => fixture(async (root, control) => {
+	await assert.rejects(manageImage(root, "build", undefined, signal()), /No supported committed/);
+	savePrivate(join(project(root), "image.json"), { name: "obsolete", base: baseImage, inputs: "previous lockfile" });
+	await assert.rejects(beginJob(root, "claude", "claude-native"), /dependencies or sandbox changed/);
+	assert.doesNotMatch(await control("status"), /Apple Container/);
+	const mac = await beginJob(root, "native", agy);
+	assert.equal(mac.job.harness, agy);
+	assert.equal(mac.job.image, undefined);
+	await finishJob(mac.job, signal());
+	await manageImage(root, "reset", undefined, signal());
+	const { job } = await beginJob(root, "claude", "claude-native");
+	assert.equal(job.image?.name, baseImage);
+}));
+
+test("skill grants are exact, Markdown only and cannot escape to host files", () => fixture(async root => {
+	const baseDir = join(root, "lib");
+	const filePath = join(baseDir, "SKILL.md");
+	writeFileSync(filePath, "trusted text");
+	writeFileSync(join(baseDir, "note.md"), "allowed");
+	symlinkSync(join(root, "lib/input"), join(baseDir, "redirect.md"));
+	const skill = { name: "fixture", filePath, baseDir, description: "demo", source: "user" };
+	const read = skillReader([skill, { ...skill, name: "hidden", hide: true }]);
+	assert.deepEqual(read("skill://fixture").content, [{ type: "text", text: "trusted text" }]);
+	assert.deepEqual(read("skill://fixture/note.md").content, [{ type: "text", text: "allowed" }]);
+	for (const url of ["skill://hidden", "skill://fixture/../top.md", "skill://fixture/redirect.md", "skill://fixture/input", "ssh://fixture", "skill://fixture/%2e%2e/top.md"]) {
+		assert.equal(read(url).isError, true, url);
+	}
+}));

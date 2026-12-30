@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+if [ "$1" = channel ]; then
+  # ForceCommand exec makes this session's unprivileged sshd our parent.
+  # EOF alone leaves sshd forwarding open dashboard and MCP connections.
+  case "$(cat "/proc/$PPID/comm")" in sshd|sshd-session) ;; *) exit 64 ;; esac
+  printf READY
+  cat >/dev/null
+  kill -TERM "$PPID"
+  exit 0
+fi
+if [ "$1" = claude-host ]; then
+  # Only a per-boot Omnigent handle and the public certificate cross this pipe.
+  IFS= read -r CLAUDE_CODE_OAUTH_TOKEN
+  case "$CLAUDE_CODE_OAUTH_TOKEN" in oa_cred_*) ;; *) exit 64 ;; esac
+  cat >/run/omni-claude-ca.pem
+  export CLAUDE_CODE_OAUTH_TOKEN
+  exec setpriv --reuid=worker --regid=worker --init-groups --no-new-privs --bounding-set=-all -- \
+    omni start --no-open --non-interactive --server ''
+fi
+# Only bootstrap has NET_ADMIN. No control port is bound to a network interface.
+uid=$1; shift
+case "$uid" in ''|*[!0-9]*|0) exit 64;; esac
+if ! id worker >/dev/null 2>&1; then
+  useradd -K UID_MIN=1 -m -u "$uid" -s /bin/bash worker
+  # Never seed a Claude profile in a verifier or a project image builder.
+  if [ "$1" = runner ]; then
+    install -d -o worker -g worker /home/worker/.claude /home/worker/.claude/skills
+    ln -s /usr/local/lib/node_modules/rea-agents/skills/reverse-engineer-anything /home/worker/.claude/skills/
+  fi
+fi
+# Keep DNS via vmnet, but deny connections to the host, metadata endpoints,
+# LAN and sibling VMs. Reply traffic and guest-local loopback stay available.
+fw=iptables-legacy
+$fw -P INPUT DROP
+$fw -A INPUT -i lo -j ACCEPT
+$fw -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+$fw -A OUTPUT -o lo -j ACCEPT
+for ns in $(awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print $2}' /etc/resolv.conf); do
+  for proto in udp tcp; do $fw -A OUTPUT -p "$proto" -d "$ns" --dport 53 -j ACCEPT; done
+done
+for addr in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ${MAC_ADDRS:-}; do
+  $fw -A OUTPUT -d "$addr" -j DROP
+done
+ip6tables-legacy -P INPUT DROP
+ip6tables-legacy -P OUTPUT DROP
+ip6tables-legacy -A INPUT -i lo -j ACCEPT
+ip6tables-legacy -A OUTPUT -o lo -j ACCEPT
+unset MAC_ADDRS
+# No inbound SSH listener. The Mac runs sshd -i over Apple Container's local exec transport.
+if [ "$1" = runner ]; then
+  rm -f /run/hostkey /run/hostkey.pub /run/omni-claude-ca.pem
+  ssh-keygen -q -t ed25519 -N '' -f /run/hostkey
+  printf '%s\n' 'HostKey /run/hostkey' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' \
+    'AuthorizedKeysFile /run/omni.pub' 'AllowUsers worker' 'PermitOpen 127.0.0.1:6767' \
+    'MaxSessions 1' 'PermitTTY no' 'ForceCommand exec /usr/local/bin/omni-boot channel' 'AllowAgentForwarding no' \
+    'AllowStreamLocalForwarding no' 'UsePAM yes' >/run/omni-sshd
+  exec sleep infinity
+fi
+# The verifier runs in a fresh VM, with no login, agent state or control channel.
+cd /workspace
+exec setpriv --reuid=worker --regid=worker --init-groups --no-new-privs --bounding-set=-all -- "$@"

@@ -1,0 +1,471 @@
+import { appendFileSync, realpathSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
+import { api, dashboard, localHost, snapshot, trustedWorkspace } from "./src/api";
+import { endsRunOnYield } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
+import { planRoute, routeFor, workerHelp } from "./src/models";
+import { discover } from "./src/discovery";
+import { usageProvider, usageReport } from "./src/quota";
+import { streamStep } from "./src/steps";
+import { identity, Store } from "./src/store";
+import { Worker, type Report } from "./src/worker";
+import { sessionKind } from "./src/assignment";
+import { buildSandbox, checkContainer, sandboxVersions } from "./src/container";
+import { collect, gcSummary, scheduleGC } from "./src/gc";
+import { manageImage } from "./src/images";
+import manifest from "./package.json" with { type: "json" };
+import { control, type Batch } from "./src/jobs";
+import { skillReader } from "./src/skills";
+import { roster as taskRoster, taskWorkers, Transcripts, type Query } from "./src/transcript";
+
+// OMP reimports the extension for each child but registers the custom API
+// process-wide, last registration wins. Route back to the issuing session's
+// lifetime, not the factory that happened to register the latest callback.
+interface Owner {
+	workers: Map<string, Worker>;
+	report: (session: string, ...args: Parameters<Report>) => void;
+	ui?: ExtensionContext["ui"];
+	file?: string;
+	transcripts?: Transcripts;
+	parent?: Owner;
+	agent?: string;
+	selected?(): string | undefined;
+	batch?: Batch;
+	children: Map<string, Batch>;
+	skill?: ReturnType<typeof skillReader>;
+	rea?: boolean;
+}
+const key = Symbol.for("omp-omniagent.session-owners");
+const processState = globalThis as typeof globalThis & { [key]?: Map<string, Owner> };
+const owners = processState[key] ??= new Map();
+
+export default async function omnigent(pi: ExtensionAPI) {
+	let roster = await discover();
+	const workers = new Map<string, Worker>();
+	const trace = process.env.OMP_OMNIGENT_TRACE;
+	const owner: Owner = { workers, report, children: new Map() };
+	const groups = new Map<string, Batch>();
+	const spawnLevels = new Map<string, Map<number, string>>();
+	function selected(id: string) {
+		for (const child of owners.values()) {
+			if (child.parent === owner && child.agent === id) return child.selected?.();
+		}
+	}
+	function report(session: string, event: string, detail: string) {
+		const ui = owner.parent?.ui ?? owner.ui;
+		// Only routing, activity labels and dashboard IDs, never prompts, arguments or MCP capabilities.
+		if (trace) appendFileSync(trace, JSON.stringify({ time: Date.now(), session, event, detail }) + "\n", { mode: 0o600 });
+		if (event === "session" || event === "approval" || event === "interruption-unconfirmed") {
+			const label = event === "session" ? "Omnigent" : event === "approval" ? "Review native approval" : "Could not confirm interruption; inspect";
+			const message = `${label}${owner.agent ? ` (${owner.agent})` : ""}: ${detail}`;
+			if (ui) ui.notify(message, event === "session" ? "info" : "warning");
+			else console.error(message);
+		}
+		if (event === "integration" || event === "retained" || event === "transcript-error") {
+			const line = `${owner.agent ?? "Omnigent"}: ${detail}`;
+			if (ui) ui.notify(line, event === "integration" ? "info" : "warning");
+			else console.error(line);
+		}
+		if (event === "route" || event === "activity" || event === "completed") {
+			ui?.setStatus("omnigent", `Omnigent · ${detail}`);
+		}
+	}
+
+	function bind(_: unknown, ctx: ExtensionContext) {
+		owner.ui = ctx.hasUI ? ctx.ui : undefined;
+		owner.file = ctx.sessionManager.getSessionFile();
+		owner.skill = skillReader(ctx.skills);
+		owner.rea = ctx.skills.some(skill => !skill.hide && skill.name === "reverse-engineer-anything");
+		if (ctx.agent.kind === "sub") {
+			owner.agent = ctx.agent.id;
+			owner.selected = () => {
+				const model = ctx.models.current();
+				if (model?.provider !== "omnigent") return;
+				const level = pi.getThinkingLevel() ?? model.thinking?.defaultLevel;
+				return `omni-${model.id}${level ? `:${level}` : ""}`;
+			};
+			const parent = ctx.sessionManager.getHeader()?.parentSession;
+			if (parent) {
+				const direct = [...owners.values()].find(other => other !== owner && other.file === parent);
+				owner.parent = direct?.parent ?? direct;
+				owner.batch ??= direct?.children.get(ctx.agent.id);
+			}
+		}
+		const directory = ctx.sessionManager.getArtifactsDir();
+		if (!owner.parent && owner.transcripts?.directory !== directory) {
+			owner.transcripts?.close();
+			owner.transcripts = new Transcripts(directory);
+		}
+		owners.set(identity(realpathSync(ctx.cwd), ctx.sessionManager.getSessionId()), owner);
+	}
+
+	const provider: Parameters<ExtensionAPI["registerProvider"]>[1] = {
+		api: "omnigent-native", baseUrl: api, apiKey: "local-native-session", usage: usageProvider,
+		streamSimple(model, context, options = {}) {
+			return streamStep(model, options.signal, async () => {
+				const kind = sessionKind(options);
+				if (!options.sessionId || !kind) {
+					throw new Error("Use Omnigent for coding sessions, /btw and compaction. Select a separate utility model for background inference.");
+				}
+				const workspace = realpathSync(options.cwd || process.cwd());
+				const session = options.sessionId;
+				const key = identity(workspace, session);
+				const issuer = kind === "btw" ? identity(workspace, options.parentSessionId!) : key;
+				const host = owners.get(issuer) ?? owner;
+				const profile = roster.catalog.get(model.id);
+				if (kind === "compact") {
+					// Summary and split-turn requests may run concurrently with the
+					// parent and with each other, all under the parent's OMP id.
+					const side = `${session}:compact:${crypto.randomUUID()}`;
+					const temporary = new Worker(workspace, side, (event, detail) => host.report(side, event, detail));
+					try { return await temporary.step(profile, context, options); }
+					finally { await temporary.stop(); }
+				}
+				let worker = host.workers.get(key);
+				if (!worker) {
+					const group = host.parent ?? host;
+					worker = new Worker(workspace, session, (event, detail) => host.report(session, event, detail), {
+						agent: host.agent, batch: kind === "main" ? host.batch : undefined, skill: host.skill,
+						transcripts: group.transcripts, rea: host.rea,
+						peer: id => [...owners.values()].some(site => site !== host && site.parent === group && site.agent === id),
+					});
+					host.workers.set(key, worker);
+				}
+				return worker.step(profile, context, options);
+			});
+		},
+	};
+	function registerModels() {
+		const { models } = roster.catalog;
+		if (models.length) pi.registerProvider("omnigent", { ...provider, models });
+		else pi.unregisterProvider("omnigent");
+	}
+	if (roster.catalog.models.length) registerModels();
+
+	// Task descriptions may have been cached before the extension ran. Use
+	// OMP's own rescan, with the exact extension roots of the live session.
+	async function rescan(ctx: ExtensionContext) {
+		const session = AgentRegistry.global().get(ctx.agent.id)?.session;
+		await refreshAgentDiscovery(ctx.cwd, session?.effectiveExtensionRoots);
+	}
+	async function refresh(ctx: ExtensionContext, force: boolean) {
+		const next = await discover(force);
+		const changed = !isDeepStrictEqual(roster.catalog.profiles, next.catalog.profiles);
+		roster = next;
+		if (changed) registerModels();
+		if (changed || next.changed || force) await rescan(ctx);
+	}
+	pi.on("before_agent_start", async (_, ctx) => {
+		if (ctx.agent.kind === "main" && Date.now() >= roster.until) await refresh(ctx, false);
+	});
+
+	// OMP reserves an agent ID per spawn. Only siblings explicitly routed through
+	// this provider share a verification gate; unrelated task tools are unchanged.
+	pi.on("tool_call", event => {
+		const input = event.input as Record<string, unknown>;
+		// Keep native write as the sole authority for targeting, ownership,
+		// permissions, policy, effort ceilings and the selection receipt.
+		if (event.toolName === "write" && typeof input.content === "string") {
+			const target = /^agent:\/\/([^/?#]+)\/(model|effort)$/.exec(String(input.path));
+			if (!target) return;
+			const current = selected(target[1]);
+			if (!current) return;
+			const raw = input.content.trim();
+			try {
+				const content = target[2] === "model" ? roster.catalog.selector(raw)?.canonical : roster.catalog.effortFor(current.split(":")[0], raw);
+				if (content && content !== input.content) return { input: { ...input, content } };
+				if (!content && /^(omni-|omnigent\/)/i.test(raw)) return { block: true, reason: roster.catalog.help };
+			} catch (error) { return { block: true, reason: String(error) }; }
+			return;
+		}
+		if (event.toolName !== "task") return;
+		const tasks = Array.isArray(input.tasks) ? input.tasks : [input];
+		const levels = new Map<number, string>();
+		let count = 0;
+		for (const [i, t] of tasks.entries()) {
+			const role = typeof t?.agent === "string" && /^(?:omni-|(?:carbon|fable|opus\d+|open56)(?::|$))/.test(t.agent);
+			if (!role && !/^omnigent\//.test(t?.model)) continue;
+			if (input.isolated || t.isolated) return { block: true, reason: "Omnigent already isolates its worktrees. Remove nested task isolation." };
+			try {
+				const choice = role ? roster.catalog.selector(t.agent) : undefined;
+				if (!choice && !/^omnigent\//.test(t.model)) continue;
+				count++;
+				if (!choice || choice.canonical === t.agent && !choice.effort) continue;
+				if (t.model || t.effort) return { block: true, reason: "Use just the omni-…:level agent kind, without an additional model or effort." };
+				levels.set(i, choice.canonical);
+			} catch (error) { return { block: true, reason: String(error) }; }
+		}
+		if (count > 1) groups.set(event.toolCallId, { id: crypto.randomUUID(), size: count });
+		if (!levels.size) return;
+		spawnLevels.set(event.toolCallId, levels);
+		const normalized = tasks.map((t, i) => levels.has(i) ? { ...t, agent: levels.get(i)!.split(":")[0] } : t);
+		return { input: Array.isArray(input.tasks) ? { ...input, tasks: normalized } : normalized[0] };
+	});
+	pi.on("before_subagent_spawn", event => {
+		const group = event.parentToolCallId && groups.get(event.parentToolCallId);
+		if (group && event.spawnKey) owner.children.set(event.spawnKey, group);
+		if (!event.parentToolCallId) return;
+		const levels = spawnLevels.get(event.parentToolCallId);
+		const index = event.itemIndex ?? 0;
+		const request = levels?.get(index);
+		if (!levels || !request) return;
+		levels.delete(index);
+		if (!levels.size) spawnLevels.delete(event.parentToolCallId);
+		const [role, level] = request.split(":");
+		if (!level) return;
+		const base = `omnigent/${role.slice(5)}`;
+		// A configured override or a different provider is the operator's
+		// choice. Never reroute it to satisfy an effort suffix.
+		if (event.agent !== role || event.patterns.length !== 1 || event.patterns[0].split(":")[0] !== base) {
+			return { block: true, reason: `Cannot apply ${request} to a customized route. Use ${role} without a suffix.` };
+		}
+		return { model: `${base}:${level}`, note: request };
+	});
+
+	let stopGC: (() => void) | undefined;
+	pi.on("session_start", async (event, ctx) => {
+		bind(event, ctx);
+		if (ctx.agent.kind === "sub" || stopGC) return;
+		if (roster.changed) await rescan(ctx);
+		stopGC = scheduleGC(result => {
+			const message = result ? gcSummary(result) : "Omnigent cleanup incomplete. Inspect /omni gc --dry-run.";
+			report(ctx.sessionManager.getSessionId(), "gc", message);
+			if (!result || result.removed || result.stopped) owner.ui?.notify(message, result ? "info" : "warning");
+		});
+	});
+	pi.on("session_switch", bind);
+	pi.on("agent_start", bind);
+	pi.on("message_end", ({ message }) => {
+		if (message.role !== "toolResult") return;
+		for (const worker of workers.values()) worker.steps?.remember(message);
+	});
+	pi.on("tool_result", async event => {
+		if (event.toolName === "task") {
+			if (event.isError) {
+				spawnLevels.delete(event.toolCallId);
+				groups.delete(event.toolCallId);
+				return;
+			}
+			const workers = taskWorkers(event.details);
+			if (!workers.length) return;
+			const links = workers.map(({ id }) => `${id}: omni_transcript({agent:"${id}"}) · history://${id}?detail=full`);
+			return { content: [...event.content, { type: "text" as const, text: `\nNative activity and OMP conversation:\n${links.join("\n")}\n${workerHelp(workers[0].id)}` }] };
+		}
+		if (event.toolName === "write") {
+			const control = /^agent:\/\/([^/?#]+)\/(?:model|effort)$/.exec(String(event.input.path));
+			if (!control || !selected(control[1])) return;
+			const text = event.isError ? workerHelp(control[1]) :
+				`Next native turn only; no prompt sent or running turn interrupted. When idle, write follow-up to agent://${control[1]}. Check omni_transcript({agent:"${control[1]}"}) for the native report.`;
+			return { content: [...event.content, { type: "text" as const, text: `\n${text}` }] };
+		}
+		if (event.toolName !== "yield" || event.isError) return;
+		const details = event.details as { type?: unknown; complete?: unknown; status?: unknown; schemaOverridden?: boolean } | undefined;
+		if (endsRunOnYield(details ?? event.input, false)) {
+			for (const worker of workers.values()) {
+				if (worker.steps?.parked?.id === event.toolCallId) {
+					const failed = !!event.input.error || details?.status === "aborted" || details?.schemaOverridden === true;
+					await worker.settle(event.toolCallId, event, failed);
+				}
+			}
+		}
+	});
+	pi.on("agent_end", async (event, ctx) => {
+		// A parked call can outlive the provider stream's signal. Cancel its
+		// worker even when the aborted OMP loop never sends another step.
+		const last = event.messages.findLast(m => m.role === "assistant");
+		if (last?.role !== "assistant" || !["aborted", "error"].includes(last.stopReason)) return;
+		const key = identity(realpathSync(ctx.cwd), ctx.sessionManager.getSessionId());
+		await workers.get(key)?.cancel();
+	});
+	pi.on("session_shutdown", async () => {
+		stopGC?.();
+		stopGC = undefined;
+		owner.ui = undefined;
+		for (const [id, site] of owners) if (site === owner) owners.delete(id);
+		await Promise.allSettled([...workers.values()].map(worker => worker.stop()));
+		owner.transcripts?.close();
+		workers.clear();
+		owner.children.clear();
+		groups.clear();
+		spawnLevels.clear();
+	});
+
+	async function detach(ctx: ExtensionContext) {
+		const cwd = realpathSync(ctx.cwd);
+		const session = ctx.sessionManager.getSessionId();
+		const key = identity(cwd, session);
+		const worker = workers.get(key);
+		if (worker?.busy) throw new Error("Interrupt this session before detaching");
+		await worker?.stop();
+		workers.delete(key);
+		new Store(cwd, session).forget();
+		ctx.ui.setStatus("omnigent", undefined);
+	}
+	pi.on("session_clear", (_, ctx) => detach(ctx));
+	pi.on("session_branch", (event, ctx) => event.reason === "branch" ? detach(ctx) : undefined);
+	pi.on("session_tree", (_, ctx) => detach(ctx));
+	function transcript(ctx: ExtensionContext, query: Query) {
+		trustedWorkspace();
+		if (ctx.agent.kind !== "main" || !owner.transcripts) throw new Error("Only the OMP orchestrator can inspect its native workers");
+		const history = owner.transcripts.view(query, taskRoster(ctx), selected);
+		return query.agent ? history : `${history}\n${roster.catalog.help}`;
+	}
+
+	// Coordinator tools are not exposed by the MCP bridge to sandboxed workers.
+	const { Type } = pi.typebox;
+	pi.registerTool({
+		name: "omni_transcript", label: "Omnigent worker history", approval: "read",
+		description: "List available omni-* agents, models, effort levels and running or finished workers. Pass agent for native activity after VM removal too. OMP task/IRC: history://Name?detail=full. Spawn with tasks[].agent = omni-<name>[:effort]; change a child via write agent://Name/model or agent://Name/effort.",
+		parameters: Type.Object({
+			agent: Type.Optional(Type.String({ description: "Task name (Writer, not omni-claude), or a 16-character work ID for one run" })),
+			before: Type.Optional(Type.Integer({ minimum: 1, description: "Earlier than the returned event cursor" })),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 80, description: "Recent event count (default 24)" })),
+		}),
+		async execute(_id, args, _signal, _update, ctx) {
+			return { content: [{ type: "text", text: transcript(ctx, args) }], details: {} };
+		},
+	});
+	pi.registerTool({
+		name: "omni_image", label: "Claude project image", approval: "exec",
+		description: "Prepare reusable Apple Container dependencies for this Git project's future omni-claude workers and verifier. Build uses committed root uv, requirements.txt, npm or Bun dependencies by default. No source checkout, credentials or host shell. Reset selects the stock image.",
+		parameters: Type.Object({
+			action: Type.Union([Type.Literal("status"), Type.Literal("build"), Type.Literal("reset")]),
+			setup: Type.Optional(Type.String({ maxLength: 8192, description: "Optional replacement Linux sh setup for build only, no secrets. Runs non-root in /opt/omp/project with committed dependency manifests. Install to .venv, node_modules or bin here, e.g. uv venv && uv pip install pytest." })),
+		}),
+		async execute(_id, args, signal, _update, ctx) {
+			trustedWorkspace();
+			const text = await manageImage(ctx.cwd, args.action, args.setup?.trim(), signal ?? AbortSignal.timeout(620_000));
+			return { content: [{ type: "text", text }], details: {} };
+		},
+	});
+	pi.registerCommand("omni", {
+		description: "Omnigent fleet: setup, models, refresh, status, transcript, diff, merge, discard, cleanup, gc, image, scope, verify, policy, usage, doctor, detach",
+		getArgumentCompletions(prefix) {
+			const actions = ["status", "transcript", "models", "refresh", "setup", "diff ", "merge ", "discard ", "cleanup", "gc --dry-run", "gc", "scope ", "verify ", "policy verified",
+				"policy manual", "policy never", "image status", "image build", "image reset", "usage", "doctor", "detach", "help", ...roster.catalog.models.map(m => m.id)];
+			return actions.filter(name => name.startsWith(prefix)).map(value => ({ value, label: value }));
+		},
+		async handler(args, ctx) {
+			const action = args.trim();
+			if (action === "help") {
+				ctx.ui.notify([
+					"/omni setup: build the bundled Claude worker image after starting Apple Container. Not needed for agy.",
+					"/omni models: installed worker names, efforts and controls. /omni refresh: rediscover both native model pickers now.",
+					"Spawn a worker with tasks[].agent = omni-<name>[:effort]. /omni <name>[:effort] changes THIS session instead.",
+					"When available, omni-auto uses Neon then Opus 5.6 on confirmed Gemini exhaustion. No retry of submitted work.",
+					"Both use private Git checkouts. agy runs on macOS; Claude only in Apple Container. Approvals stay in the live dashboard.",
+					"/omni status: work IDs and live sessions. /omni scope <dir>: narrow the writable path (. resets).",
+					"/omni transcript [Name|work ID] [before]: running and past native activity. Agent tool: omni_transcript({agent:\"Name\"}).",
+					"Read history://Name?detail=full for the OMP task and IRC, agent://Name for the published result.",
+					"/omni policy verified|manual|never: automatic after checks (default), explicit merge, or hold.",
+					"/omni verify <command>|auto: checks run in a disposable checkout. /omni diff <id>: inspect patch.",
+					"/omni merge <id> [id…]: verify and fast-forward. /omni discard <id>: delete. /omni cleanup: remove finished work.",
+					"/omni gc --dry-run: preview across all projects. /omni gc: stop abandoned VMs after 1h and reclaim pristine checkouts after 7 days.",
+					"GC also runs at startup and every 15 minutes. Unconfirmed work and pending patches are retained.",
+					"/omni image build: prepare committed root uv, requirements.txt, npm or Bun dependencies. /omni image status | reset.",
+					"/omni image build <sh command>: custom setup in /opt/omp/project (.venv, node_modules, bin). No credentials. Agents can use omni_image.",
+					"/omni usage: reported limits. /omni doctor: check routing. /omni detach: forget this binding only.",
+				].join("\n"));
+				return;
+			}
+			if (action === "setup") {
+				trustedWorkspace();
+				ctx.ui.notify("Building the bundled Apple Container image. The first build downloads Claude Code and developer tools.");
+				ctx.ui.notify(await buildSandbox());
+				return;
+			}
+			if (action === "models" || action === "refresh") {
+				if (action === "refresh") {
+					trustedWorkspace();
+					if (!ctx.isIdle()) throw new Error("Refresh native models between turns");
+					await refresh(ctx, true);
+				}
+				ctx.ui.notify([...roster.notes, roster.catalog.help].join("\n"));
+				return;
+			}
+			const choice = roster.catalog.selector(action);
+			if (choice) {
+				if (!ctx.isIdle()) throw new Error("Change native models between turns");
+				const model = ctx.models.resolve(`omnigent/${choice.id}`);
+				if (!model || !await pi.setModel(model)) throw new Error("Could not select the Omnigent worker");
+				// OMP otherwise carries the previous model's effort across a switch.
+				pi.setThinkingLevel(choice.level);
+				ctx.ui.notify(`Selected omnigent/${choice.id} · ${pi.getThinkingLevel()} for this session. Change effort with /effort.`);
+				return;
+			}
+			if (action === "detach") {
+				await detach(ctx);
+				ctx.ui.notify("Detached. Retained work is listed by /omni status.");
+				return;
+			}
+			if (/^transcript(\s|$)/.test(action)) {
+				const [, agent, before, extra] = action.split(/\s+/);
+				if (extra) throw new Error("Usage: /omni transcript [Name|work ID] [before]");
+				ctx.ui.notify(transcript(ctx, { agent, before: before ? Number(before) : undefined }));
+				return;
+			}
+			if (/^image(\s|$)/.test(action)) {
+				trustedWorkspace();
+				const [, operation = "status", setup] = action.match(/^image(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/)!;
+				ctx.ui.notify(await manageImage(ctx.cwd, operation, setup, AbortSignal.timeout(620_000)));
+				return;
+			}
+			if (/^gc(\s|$)/.test(action)) {
+				trustedWorkspace();
+				const dryRun = action === "gc --dry-run";
+				if (!dryRun && action !== "gc") throw new Error("Usage: /omni gc [--dry-run]");
+				if (!dryRun && !ctx.isIdle()) throw new Error("Wait for the current OMP turn before collecting worktrees");
+				const result = await collect({ dryRun });
+				ctx.ui.notify([gcSummary(result, dryRun), ...result.notes].join("\n"));
+				return;
+			}
+			if (/^(scope|verify|policy|diff|merge|discard|cleanup)(\s|$)/.test(action)) {
+				trustedWorkspace();
+				if (!ctx.isIdle() && !action.startsWith("diff ")) throw new Error("Wait for the current OMP turn before changing worktrees");
+				ctx.ui.notify(await control(ctx.cwd, action, AbortSignal.timeout(360_000)));
+				return;
+			}
+			const signal = AbortSignal.timeout(action === "doctor" ? 45_000 : 15_000);
+			if (action === "usage") {
+				const { limits, notes } = await usageReport(signal);
+				const lines = limits.map(l => `${l.label}: ${((l.amount.remainingFraction ?? 0) * 100).toFixed(1)}% left${l.window?.resetsAt ? ` until ${new Date(l.window.resetsAt).toLocaleString()}` : ""}`);
+				ctx.ui.notify([...lines, ...notes ?? []].join("\n"));
+				return;
+			}
+			if (action === "doctor") {
+				trustedWorkspace();
+				const outcomes = await Promise.allSettled([
+					(async () => {
+						const host = await localHost(signal);
+						return (await routeFor(await planRoute(roster.catalog.get("agy"), undefined, signal), host, signal)).model;
+					})(),
+					checkContainer(signal).then(async () => `image ready · Mac Claude Code subscription via Omnigent · ${await sandboxVersions(signal)}`),
+				]);
+				ctx.ui.notify([`${manifest.name} ${manifest.version} · ${roster.catalog.models.length} models`, ...roster.notes, ...outcomes.map((r, i) =>
+					`${i ? "Claude · Apple Container" : "agy · macOS"}: ${r.status === "fulfilled" ? r.value : r.reason}`)].join("\n"));
+				return;
+			}
+			if (action && action !== "status") throw new Error("Unknown Omnigent command. Use /omni help.");
+			trustedWorkspace();
+			const fleet = [...new Set(owners.values())].filter(site => site === owner || site.parent === owner)
+				.flatMap(site => [...site.workers.values()].flatMap(w => w.journal ? [{ journal: w.journal, busy: w.busy, agent: site.agent, link: w.link }] : []));
+			const saved = new Store(realpathSync(ctx.cwd), ctx.sessionManager.getSessionId()).load();
+			if (saved && !fleet.some(w => w.journal.binding.id === saved.binding.id)) fleet.push({ journal: saved, busy: false, agent: owner.agent, link: undefined });
+			const rows = await Promise.all(fleet.map(async ({ journal: { binding, last, pending }, busy, agent, link }) => {
+				const vm = binding.route.harness === "claude-native";
+				const state = vm ? undefined : await snapshot(binding.id, signal).catch(() => undefined);
+				const selected = [binding.route.model, binding.route.effort].filter(Boolean).join(" · ");
+				const observed = [state?.llm_model || last?.observed || "not reported", last?.effort].filter(Boolean).join(" · ");
+				const unresolved = pending && !busy;
+				const context = state?.last_total_tokens != null && state.context_window
+					? ` · last context: ${state.last_total_tokens.toLocaleString()} / ${state.context_window.toLocaleString()}` : "";
+				const url = link ?? (vm ? undefined : dashboard(binding.id));
+				return `${agent ? `${agent}: ` : ""}${selected} · ${state?.status ?? (busy ? "working" : "offline")}${unresolved ? " · unconfirmed" : ""} · observed: ${observed}${context}${url ? `\n${url}` : ""}`;
+			}));
+			const status = await control(ctx.cwd, "status", signal).catch(error => `No worktree status: ${error.message}`);
+			ctx.ui.notify([status, ...rows].join("\n"));
+		},
+	});
+}

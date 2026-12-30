@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+# Run only in the ARM64 build stage. Keep compilers, archives and upstream
+# source trees out of the final worker; no host tools or state are mounted.
+root=/opt/rea
+mkdir -p "$root/bin" "$root/jdk" "$root/dotnet" "$root/kuna" "$root/wabt"
+cd /tmp
+fetch() {
+  curl -fsSL --retry 3 "$1" -o "$2"
+  echo "$3  $2" | "${4:-sha256sum}" -c -
+}
+fetch https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jdk_aarch64_linux_hotspot_25.0.5.1_2.tar.gz jdk.tar.gz c37879e0d08eeb1baa69fcbb7758cd455b7b1c0ceab1e2a136ccb1713c530984
+tar xzf jdk.tar.gz --strip-components=1 -C "$root/jdk"
+fetch https://github.com/Noelo-Lab/kuna/releases/download/v1.1000/kuna-v1.1000-linux-arm64.tar.gz kuna.tar.gz 7e530c360cf4ecd529c8879b2dbcdca40201e18fdcc2002ae5ac8cf172fe16b5
+tar xzf kuna.tar.gz --strip-components=1 -C "$root/kuna"
+fetch https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-arm64.tar.gz wabt.tar.gz a7632c1cc66f70886441842ecf5a2ffa91a98c79e026059458451234ad013ea8
+tar xzf wabt.tar.gz --strip-components=1 -C "$root/wabt"
+fetch https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip jadx.zip 1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3
+unzip -q jadx.zip -d "$root/jadx"
+chmod 755 "$root/jadx/bin/jadx"
+fetch https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.8.0/jadx-headless-mcp-0.8.0-all.jar "$root/jadx-mcp.jar" 4b9a01c23845c123c217840182d2b5f2c26a7ca20dec3d08810b310fc80a2372
+fetch https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar "$root/apktool.jar" dbf930b076c6b9be08d57c449cacefc3bdd6b71ebd59b3066fc0e1f5b14f9423
+printf '%s\n' '#!/bin/sh' 'exec /opt/rea/jdk/bin/java -jar /opt/rea/apktool.jar "$@"' >"$root/bin/apktool"
+fetch https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.16/dotnet-runtime-10.0.16-linux-arm64.tar.gz dotnet.tar.gz b49e0acb2ec8c0c0d47b10d7aaef4d400f3bf621823bf3522e589fa3ffe2afd2728a1b8405ef5bc2df6ff5d04ec77389878bc0c0e351d2fe07bfac6e1b8895c7 sha512sum
+tar xzf dotnet.tar.gz -C "$root/dotnet"
+fetch https://api.nuget.org/v3-flatcontainer/ilspycmd.any/11.3.0.10298/ilspycmd.any.11.3.0.10298.nupkg ilspy.zip 5c4ca58e1ce27bcf7fc1b3b73afdf97e40a7132647e59f5d8577c4d0605663c4
+unzip -q ilspy.zip 'tools/*' -d "$root/ilspy"
+printf '%s\n' '#!/bin/sh' 'exec /opt/rea/dotnet/dotnet /opt/rea/ilspy/tools/net10.0/any/ilspycmd.dll "$@"' >"$root/bin/ilspycmd"
+chmod 755 "$root/bin/"*
+
+# The optional Node binding normally downloads itself in a lifecycle script.
+# Verify the release asset instead, and leave all npm install scripts off.
+fetch https://github.com/frida/frida/releases/download/17.31.1/frida-v17.31.1-napi-v8-linux-arm64.tar.gz binding.tar.gz c22e65b8cefd755cf7c6f60d18de72ff800659c1135d6c7ca428945cb013790c
+tar xzf binding.tar.gz build/frida_binding.node
+
+# NativeAOT is opt-in: exporting its setting globally disables non-x64 targets.
+# Compile REA 7.2.0's adapter with its pinned upstream source and no Gradle.
+fetch https://codeload.github.com/Washi1337/ghidra-nativeaot/tar.gz/effeb734fc570c32650f88b159608979dc7b423e nativeaot.tar.gz 7de321df2167f65b324613572be0e8b261fb021664966741b575f103b23fc566
+mkdir upstream bridge classes
+tar xzf nativeaot.tar.gz --strip-components=1 -C upstream
+src=https://raw.githubusercontent.com/morluto/rea/b945c9c83362fc49e12082378d09f77b2a386544/bridge/nativeaot
+fetch "$src/NativeAotDirectory.java" bridge/NativeAotDirectory.java 364f4f065926a4ad9b4c95f32772ebf782ed470c0432326f265b8a59d695e0fd
+fetch "$src/NativeAotExtension.java" bridge/NativeAotExtension.java 01ad7eb3aabbba575dd6fdad00e7ca1ca0cbda093ac6adf13ac433c6c37f56b3
+fetch "$src/NativeAotMethodConventions.java" bridge/NativeAotMethodConventions.java 2d4ec9a5b5825dbe1f4409cc60bcab325f3e1305302385e74bb9ac6cff620ae1
+fetch "$src/NativeAotTypeMetadata.java" bridge/NativeAotTypeMetadata.java 84264f93e8e0d5da2b3734be811c1f19596553e9f106b1910ffcaa0c114f7cc4
+cp upstream/LICENSE.md classes/LICENSE-ghidra-nativeaot.md
+find upstream/src/main/java bridge -name '*.java' >sources
+cp=$(find "$root/ghidra/Ghidra" -name '*.jar' | paste -sd : -)
+"$root/jdk/bin/javac" -J-Xmx512m -proc:none --release 25 -cp "$cp" -d classes @sources
+"$root/jdk/bin/jar" --create --file "$root/rea-ghidra-nativeaot.jar" -C classes .

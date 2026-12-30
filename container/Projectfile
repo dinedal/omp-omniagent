@@ -1,0 +1,6 @@
+# Inherit the locally installed worker. Keep the privileged launch PATH intact.
+ARG WORKER_UID
+COPY project-env /opt/omp/project-env
+RUN printf '\n. /opt/omp/project-env\n' >>/usr/local/lib/python3.12/site-packages/omnigent/resources/scripts/claude_tool_env.sh \
+ && ln -s /opt/omp/project/node_modules /node_modules
+ADD --chown=${WORKER_UID}:0 deps.tar /opt/omp/project/

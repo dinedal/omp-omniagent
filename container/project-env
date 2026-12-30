@@ -1,0 +1,7 @@
+# Sourced only by non-root dependency setup, Claude tool shells and verifiers.
+export OMP_PROJECT_ENV=/opt/omp/project
+export UV_PROJECT_ENVIRONMENT=$OMP_PROJECT_ENV/.venv UV_PYTHON_INSTALL_DIR=$OMP_PROJECT_ENV/pythons
+export UV_TOOL_DIR=$OMP_PROJECT_ENV/tools UV_TOOL_BIN_DIR=$OMP_PROJECT_ENV/bin
+export NPM_CONFIG_PREFIX=$OMP_PROJECT_ENV
+export PATH=$OMP_PROJECT_ENV/bin:$OMP_PROJECT_ENV/node_modules/.bin:$UV_PROJECT_ENVIRONMENT/bin:$PATH
+if [ -x "$UV_PROJECT_ENVIRONMENT/bin/python" ]; then export VIRTUAL_ENV=$UV_PROJECT_ENVIRONMENT; fi

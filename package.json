@@ -1,0 +1,26 @@
+{
+  "name": "omp-omniagent",
+  "version": "0.5.0",
+  "type": "module",
+  "description": "Delegate Oh My Pi tasks to Antigravity and sandboxed Claude Code through Omnigent",
+  "license": "MIT",
+  "repository": "github:dinedal/omp-omniagent",
+  "keywords": ["omp-plugin", "omnigent", "antigravity", "claude-code"],
+  "files": ["index.ts", "src/*.ts", "src/*.py", "container"],
+  "omp": {
+    "extensions": ["./index.ts"]
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "sandbox:build": "bun src/build-sandbox.ts",
+    "sandbox:check": "bun live/sandbox.ts",
+    "test": "bun test test"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-ai": "19.8.15",
+    "@oh-my-pi/pi-coding-agent": "19.8.15",
+    "@oh-my-pi/pi-utils": "19.8.15",
+    "@types/bun": "1.3.11",
+    "typescript": "6.0.3"
+  }
+}
