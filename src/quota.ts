@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { guest } from "./container";
+import { agyProbe } from "./pickers";
 import { dirname, join } from "node:path";
 import { savePrivate, stateRoot } from "./store";
 import { execFile } from "node:child_process";
@@ -55,8 +56,8 @@ export async function quota(signal?: AbortSignal) {
 	if (cached && cached.until > Date.now()) return cached.value;
 	// Share one bounded CLI probe between simultaneous task spawns. Cancellation of
 	// one worker must not cancel a different worker's probe.
-	inflight ??= run("agy", ["usage", "--json"], { timeout: 8_000, maxBuffer: 256 * 1024 })
-		.then(({ stdout }) => geminiUsage(stdout))
+	inflight ??= agyProbe(["usage", "--json"], { timeout: 8_000, maxBuffer: 256 * 1024 })
+		.then(stdout => geminiUsage(stdout))
 		.catch((): Quota => ({ windows: [], reason: "Could not read agy usage --json" }))
 		.then(value => {
 			const ttl = value.available === undefined ? 3_000 : 20_000;
@@ -69,15 +70,15 @@ export async function quota(signal?: AbortSignal) {
 	return value;
 }
 
-// The 0.27 host catalog reports Claude's source, but not agy's. The launcher's
-// resolver accounts for configured gateways and API keys that override a CLI
-// login. Only the mode crosses the process boundary; never read a key in OMP.
+// Use the launcher's credential resolver directly. Its full launch check also
+// runs an unguarded `agy models` for a login warning. Never pass a key to OMP.
 let checkingLaunch: Promise<string> | undefined;
 async function agyMode() {
 	const cli = Bun.which("omni") ?? Bun.which("omnigent");
 	if (!cli) throw new Error("Omnigent CLI not found on PATH");
 	const python = join(dirname(await realpath(cli)), "python");
-	const probe = "from omnigent.harnesses.antigravity_native.launch import resolve_native_antigravity_launch as launch; print(launch().auth_mode)";
+	const probe = `from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+print("subscription" if resolve_antigravity_credentials() is None else "api-key")`;
 	try {
 		const { stdout } = await run(python, ["-I", "-c", probe], { timeout: 10_000, maxBuffer: 32 * 1024 });
 		return stdout.trim();

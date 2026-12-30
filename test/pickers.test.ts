@@ -1,5 +1,29 @@
-import { expect, test } from "bun:test";
-import { parseClaude, parseGemini } from "../src/pickers";
+import { expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { agyProbe, parseClaude, parseGemini } from "../src/pickers";
+
+test.skipIf(process.platform !== "darwin")("metadata probes cannot load hooks or launch commands, even via a linked CLI", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "agy-probe-"));
+	const cli = join(dir, "agy");
+	const which = spyOn(Bun, "which").mockReturnValue(cli);
+	try {
+		symlinkSync("/bin/bash", cli);
+		writeFileSync(join(dir, "hooks.json"), "{}");
+		writeFileSync(join(dir, "settings.json"), "{}");
+		const stdout = await agyProbe(["--noprofile", "--norc", "-c", `
+			if [[ -r "$1/hooks.json" ]]; then echo hooks; fi
+			/usr/bin/touch "$1/launched" 2>/dev/null
+			[[ -r "$1/settings.json" ]] && echo settings
+		`, "probe", dir], { timeout: 3000, maxBuffer: 1024 });
+		expect(stdout.trim()).toBe("settings");
+		expect(existsSync(join(dir, "launched"))).toBeFalse();
+	} finally {
+		which.mockRestore();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 test("agy groups future models by exact base and advertises only listed efforts", () => {
 	const rows = ["gemini-pro-orchestrator-neon\tOrchestrator (Neon)", "claude-opus-5-5-high\tClaude Opus 5.5 (High)",

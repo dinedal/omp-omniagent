@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { promisify } from "node:util";
 
@@ -70,13 +71,27 @@ export function parseClaude(rows: unknown): Pick[] {
 	return [...picks.values()];
 }
 
-export async function listGemini(): Promise<Pick[]> {
+// Even metadata commands initialize hooks. Keep the real login: AGY uses
+// /usr/bin/security to read the Keychain. Never retry an unguarded probe.
+const probePolicy = `(version 1)
+(allow default)
+(deny file-read* (regex #"/hooks[.]json$") (with no-report) (with errno 2))
+(deny process-exec*)
+(allow process-exec* (literal (param "AGY")) (literal "/usr/bin/security"))`;
+
+export async function agyProbe(args: string[], limits: { timeout: number; maxBuffer: number }) {
 	const env = nativeEnv();
 	const agy = Bun.which("agy", { PATH: env.PATH });
 	if (!agy) throw new Error("Cannot find agy on the Mac");
+	const binary = realpathSync(agy);
+	const { stdout } = await run("/usr/bin/sandbox-exec", ["-D", `AGY=${binary}`, "-p", probePolicy, binary, ...args],
+		{ ...limits, cwd: "/", env, killSignal: "SIGKILL" });
+	return stdout;
+}
+
+export async function listGemini(): Promise<Pick[]> {
 	try {
-		const { stdout } = await run(agy, ["models"], { cwd: "/", env, timeout, maxBuffer, killSignal: "SIGKILL" });
-		return parseGemini(stdout);
+		return parseGemini(await agyProbe(["models"], { timeout, maxBuffer }));
 	} catch {
 		throw new Error("Cannot read agy models");
 	}
