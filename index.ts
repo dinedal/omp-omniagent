@@ -1,8 +1,9 @@
 import { appendFileSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { isAgentViewSession, isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { cfgTaskCapEffortAtParent } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
@@ -13,7 +14,7 @@ import { discover } from "./src/discovery";
 import { usageProvider, usageReport } from "./src/quota";
 import { streamStep } from "./src/steps";
 import { identity, Store } from "./src/store";
-import { Worker, type Report } from "./src/worker";
+import { Worker } from "./src/worker";
 import { sessionKind } from "./src/assignment";
 import { buildSandbox, checkContainer, sandboxVersions } from "./src/container";
 import { collect, gcSummary, scheduleGC } from "./src/gc";
@@ -31,7 +32,7 @@ interface Owner {
 	workers: Map<string, Worker>;
 	reviews: Map<string, string>;
 	notifyReview(content: string): void;
-	report: (session: string, ...args: Parameters<Report>) => void;
+	unwatch?(): void;
 	ui?: ExtensionContext["ui"];
 	file?: string;
 	transcripts?: Transcripts;
@@ -49,12 +50,98 @@ const key = Symbol.for("omp-omniagent.session-owners");
 const processState = globalThis as typeof globalThis & { [key]?: Map<string, Owner> };
 const owners = processState[key] ??= new Map();
 
+function bindSkills(site: Owner, skills: ExtensionContext["skills"]) {
+	site.skill = skillReader(skills);
+	site.rea = skills.some(skill => !skill.hide && skill.name === "reverse-engineer-anything");
+}
+
+function selection(model: ReturnType<ExtensionContext["models"]["current"]>, effort?: string) {
+	if (model?.provider !== "omnigent") return;
+	const level = effort ?? model.thinking?.defaultLevel;
+	return `omni-${model.id}${level ? `:${level}` : ""}`;
+}
+
+async function settleYield(site: Owner, result: Pick<ToolResultMessage, "toolCallId" | "content" | "isError" | "details">, input?: Record<string, unknown>) {
+	if (result.isError) return;
+	const details = result.details as { type?: unknown; complete?: unknown; status?: unknown; schemaOverridden?: boolean } | undefined;
+	for (const worker of site.workers.values()) {
+		const call = worker.steps?.parked;
+		if (call?.id !== result.toolCallId || call.name !== "yield") continue;
+		const args = input ?? call.arguments;
+		if (endsRunOnYield(details ?? args, false)) {
+			await worker.settle(call.id, result, !!args.error || details?.status === "aborted" || details?.schemaOverridden === true);
+		}
+	}
+}
+
+async function release(site: Owner) {
+	site.unwatch?.();
+	if (site.agent) site.parent?.reviews.delete(site.agent);
+	for (const [id, other] of owners) if (other === site) owners.delete(id);
+	await Promise.allSettled([...site.workers.values()].map(worker => worker.stop()));
+	site.workers.clear();
+}
+
+// Worker threads have their own extension globals, but OMP dispatches custom
+// providers on main. Resolve the actual mirrored child, never the last factory.
+async function bindRemote(workspace: string, sessionId: string, issuer: string) {
+	const registry = AgentRegistry.global();
+	const matches = registry.list().filter(r => r.kind === "sub" && r.session?.sessionManager.getSessionId() === sessionId &&
+		realpathSync(r.session.sessionManager.getCwd()) === workspace);
+	const ref = matches.length === 1 ? matches[0] : undefined;
+	const session = ref?.session;
+	const parent = ref?.parentId && registry.get(ref.parentId)?.session;
+	if (!ref || !session || isLocalAgentSession(session) || !isAgentViewSession(session) ||
+		!parent || parent.instanceKey !== ref.parentSessionKey) return;
+	const manager = parent.sessionManager;
+	const parentKey = identity(realpathSync(manager.getCwd()), manager.getSessionId());
+	const direct = owners.get(parentKey);
+	if (!direct) return;
+	const site: Owner = {
+		agent: ref.id, file: session.sessionFile, parent: direct.parent ?? direct, batch: direct.children.get(ref.id),
+		workers: new Map(), reviews: new Map(), children: new Map(), notifyReview: direct.notifyReview,
+		selected: () => selection(session.model, session.thinkingLevel),
+	};
+	const unsubscribe = session.subscribe(event => {
+		if (event.type === "message_end" && event.message.role === "toolResult") {
+			for (const worker of site.workers.values()) worker.steps?.remember(event.message);
+			if (event.message.toolName === "yield") void settleYield(site, event.message).catch(error =>
+				site.parent?.ui?.notify(`${ref.id}: ${error}`, "error"));
+		} else if (event.type === "agent_end") {
+			const last = event.messages.findLast(m => m.role === "assistant");
+			if (last?.role === "assistant" && ["aborted", "error"].includes(last.stopReason)) void site.workers.get(issuer)?.cancel();
+		}
+	});
+	try {
+		// subscribe starts the view; a round trip lets the initial branch and
+		// skill catalog arrive before reading the role's permissions.
+		await session.settleInFlightMessagePersistence();
+		const init = session.sessionManager.getBranch().find(e => e.type === "session_init");
+		if (!init || registry.get(ref.id) !== ref || ref.session !== session || owners.get(parentKey) !== direct) return;
+		const existing = owners.get(issuer);
+		if (existing) return existing;
+		bindSkills(site, session.skills);
+		site.readOnlyAgent = init.readOnly;
+		site.parentEffortCeiling = init.parentEffortCeiling;
+		const off = registry.onChange(event => {
+			if (event.ref.id !== ref.id) return;
+			if (event.type === "removed" || event.ref !== ref || ref.session !== session ||
+				ref.status === "parked" || ref.status === "aborted") void release(site);
+		});
+		site.unwatch = () => { off(); unsubscribe(); };
+		owners.set(issuer, site);
+		return site;
+	} finally {
+		if (!site.unwatch) unsubscribe();
+	}
+}
+
 export default async function omnigent(pi: ExtensionAPI) {
 	let roster = await discover();
 	const workers = new Map<string, Worker>();
 	const trace = process.env.OMP_OMNIGENT_TRACE;
 	const owner: Owner = {
-		workers, report, children: new Map(), reviews: new Map(),
+		workers, children: new Map(), reviews: new Map(),
 		// An aside ends an interruptible wait without interrupting unrelated tools.
 		notifyReview(content) {
 			pi.sendMessage({ customType: "omni-approval", content, display: true }, { deliverAs: "aside" });
@@ -77,7 +164,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 		if (session && isLocalAgentSession(session) && !cfgTaskCapEffortAtParent.get(session.settings)) return;
 		return level;
 	}
-	function report(session: string, event: string, detail: string) {
+	function report(owner: Owner, session: string, event: string, detail: string) {
 		const ui = owner.parent?.ui ?? owner.ui;
 		// Only routing, activity labels and dashboard IDs, never prompts, arguments or MCP capabilities.
 		if (trace) appendFileSync(trace, JSON.stringify({ time: Date.now(), session, event, detail }) + "\n", { mode: 0o600 });
@@ -113,8 +200,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 		const file = ctx.sessionManager.getSessionFile();
 		if (owner.file !== file) owner.reviews.clear();
 		owner.file = file;
-		owner.skill = skillReader(ctx.skills);
-		owner.rea = ctx.skills.some(skill => !skill.hide && skill.name === "reverse-engineer-anything");
+		bindSkills(owner, ctx.skills);
 		if (ctx.agent.kind === "sub") {
 			owner.agent = ctx.agent.id;
 			// Honor OMP's declared role restriction, never infer permissions from task prose.
@@ -122,12 +208,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 			owner.readOnlyAgent = init?.readOnly;
 			// A live worker retains its launch ceiling even if the parent changes effort.
 			owner.parentEffortCeiling = init?.parentEffortCeiling;
-			owner.selected = () => {
-				const model = ctx.models.current();
-				if (model?.provider !== "omnigent") return;
-				const level = pi.getThinkingLevel() ?? model.thinking?.defaultLevel;
-				return `omni-${model.id}${level ? `:${level}` : ""}`;
-			};
+			owner.selected = () => selection(ctx.models.current(), pi.getThinkingLevel());
 			const parent = ctx.sessionManager.getHeader()?.parentSession;
 			if (parent) {
 				const direct = [...owners.values()].find(other => other !== owner && other.file === parent);
@@ -154,21 +235,23 @@ export default async function omnigent(pi: ExtensionAPI) {
 				const workspace = realpathSync(options.cwd || process.cwd());
 				const session = options.sessionId;
 				const key = identity(workspace, session);
-				const issuer = kind === "btw" ? identity(workspace, options.parentSessionId!) : key;
-				const host = owners.get(issuer) ?? owner;
+				const issuingSession = kind === "btw" ? options.parentSessionId! : session;
+				const issuer = issuingSession === session ? key : identity(workspace, issuingSession);
+				const host = owners.get(issuer) ?? await bindRemote(workspace, issuingSession, issuer);
+				if (!host) throw new Error("Cannot identify the issuing OMP session. No native task started.");
 				const profile = roster.catalog.get(model.id);
 				if (kind === "compact") {
 					// Summary and split-turn requests may run concurrently with the
 					// parent and with each other, all under the parent's OMP id.
 					const side = `${session}:compact:${crypto.randomUUID()}`;
-					const temporary = new Worker(workspace, side, (event, detail) => host.report(side, event, detail));
+					const temporary = new Worker(workspace, side, (event, detail) => report(host, side, event, detail));
 					try { return await temporary.step(profile, context, options); }
 					finally { await temporary.stop(); }
 				}
 				let worker = host.workers.get(key);
 				if (!worker) {
 					const group = host.parent ?? host;
-					worker = new Worker(workspace, session, (event, detail) => host.report(session, event, detail), {
+					worker = new Worker(workspace, session, (event, detail) => report(host, session, event, detail), {
 						agent: host.agent, batch: kind === "main" ? host.batch : undefined, skill: host.skill,
 						transcripts: group.transcripts, rea: host.rea, readOnlyAgent: host.readOnlyAgent,
 						peer: id => [...owners.values()].some(site => site !== host && site.parent === group && site.agent === id),
@@ -319,7 +402,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 		if (roster.changed) await rescan(ctx);
 		stopGC = scheduleGC(result => {
 			const message = result ? gcSummary(result) : "Omnigent cleanup incomplete. Inspect /omni gc --dry-run.";
-			report(ctx.sessionManager.getSessionId(), "gc", message);
+			report(owner, ctx.sessionManager.getSessionId(), "gc", message);
 			if (!result || result.removed || result.stopped) owner.ui?.notify(message, result ? "info" : "warning");
 		});
 	});
@@ -353,16 +436,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 				`Next native turn only; no prompt sent or running turn interrupted. When idle, write follow-up to agent://${control[1]}. Check omni_transcript({agent:"${control[1]}"}) for the native report.`);
 			return { content: [...event.content, { type: "text" as const, text: `\n${text}` }] };
 		}
-		if (event.toolName !== "yield" || event.isError) return;
-		const details = event.details as { type?: unknown; complete?: unknown; status?: unknown; schemaOverridden?: boolean } | undefined;
-		if (endsRunOnYield(details ?? event.input, false)) {
-			for (const worker of workers.values()) {
-				if (worker.steps?.parked?.id === event.toolCallId) {
-					const failed = !!event.input.error || details?.status === "aborted" || details?.schemaOverridden === true;
-					await worker.settle(event.toolCallId, event, failed);
-				}
-			}
-		}
+		if (event.toolName === "yield") await settleYield(owner, event, event.input);
 	});
 	pi.on("agent_end", async (event, ctx) => {
 		// A parked call can outlive the provider stream's signal. Cancel its
@@ -377,11 +451,10 @@ export default async function omnigent(pi: ExtensionAPI) {
 		stopGC = undefined;
 		owner.ui = undefined;
 		owner.reviews.clear();
-		if (owner.agent) owner.parent?.reviews.delete(owner.agent);
-		for (const [id, site] of owners) if (site === owner) owners.delete(id);
-		await Promise.allSettled([...workers.values()].map(worker => worker.stop()));
+		const closing = [release(owner)];
+		for (const site of owners.values()) if (site.parent === owner && site.unwatch) closing.push(release(site));
+		await Promise.all(closing);
 		owner.transcripts?.close();
-		workers.clear();
 		owner.children.clear();
 		groups.clear();
 		spawnLevels.clear();

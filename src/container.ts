@@ -129,12 +129,20 @@ export async function workerVMs(root: string) {
 }
 
 async function state(id: string, expected?: WorkerVM) {
-	const row = (await inventory()).find(row => row.configuration.id === name(id));
-	if (row && (row.configuration.labels?.[label] !== id || expected && (workspace(row) !== expected.work ||
-		row.configuration.creationDate !== expected.created || row.status.startedDate !== expected.started || row.status.state !== expected.state))) {
+	// Listing the entire fleet per start/stop overloads Apple Container in
+	// parallel batches. Only a confirmed miss for this exact name means absent.
+	const target = name(id);
+	const result = await run(cli, ["inspect", target], { timeout: 8000 }).catch(error => {
+		if (error.code === 1 && error.stderr?.trim() === `Error: container not found: ${target}`) return;
+		throw error;
+	});
+	if (!result) return;
+	const [row]: ContainerRow[] = JSON.parse(result.stdout);
+	if (row?.configuration.id !== target || row.configuration.labels?.[label] !== id || expected && (workspace(row) !== expected.work ||
+		row.configuration.creationDate !== expected.created || row.status.startedDate !== expected.started || row.status.state !== expected.state)) {
 		throw new Error("Refusing to operate on a foreign or changed Apple container");
 	}
-	return row?.status.state;
+	return row.status.state;
 }
 
 export async function stopContainer(id: string, remove = false, expected?: WorkerVM) {
@@ -144,8 +152,7 @@ export async function stopContainer(id: string, remove = false, expected?: Worke
 		if (status !== "stopped") await run(cli, ["stop", "-t", "2", name(id)], { timeout: 20_000 });
 		if (remove) await run(cli, ["delete", name(id)], { timeout: 20_000 });
 	} catch (error) {
-		// A --rm guest can disappear between listing and stop/delete. Only
-		// accept a race if inventory independently confirms it is now gone.
+		// A --rm guest can disappear between inspection and stop/delete.
 		if (await state(id)) throw error;
 	}
 }

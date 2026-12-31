@@ -115,6 +115,29 @@ test("include shared task context and all new follow-ups once, not the previous 
 	expect(handoff.key).toBe(followUp.key);
 });
 
+test("an idle worker sees its new agent message directly even when its role requires a brief", () => {
+	const context: Context = {
+		systemPrompt: ["⁂ Role\n" + "Project conventions. ".repeat(120)],
+		messages: [{
+			role: "assistant", content: [{ type: "text", text: "previous reply" }], timestamp: 1, stopReason: "stop",
+			provider: "omnigent", model: "haiku", api: "omnigent-native", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0,
+				totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		}, { role: "user", attribution: "agent", content: "<irc>Report the remaining failures</irc>", timestamp: 2 }],
+	};
+	const next = assignment(context, false);
+	expect(next.prompt).toContain("Report the remaining failures");
+	expect(next.prompt).not.toContain("previous reply");
+	expect(next.prompt).not.toContain("Project conventions.");
+	expect(next.prompt).toContain("omp__brief");
+	expect(JSON.stringify(next.brief)).toContain("Project conventions.");
+	for (const content of ["<irc>hidden\x1b[2J</irc>", "large ".repeat(400).trim()]) {
+		context.messages[1] = { role: "user", attribution: "agent", content, timestamp: 3 };
+		const guarded = assignment(context, false);
+		expect(guarded.prompt).not.toContain(content);
+		expect(guarded.brief.content[0]).toMatchObject({ text: expect.stringContaining(content) });
+	}
+});
+
 test("the first follow-up after interruption cannot concatenate or replay an earlier request", () => {
 	const context: Context = { messages: [{ role: "user", timestamp: 4, content: "original task" }] };
 	const { key } = assignment(context, false);

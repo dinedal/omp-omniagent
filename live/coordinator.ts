@@ -6,6 +6,8 @@ import { basename, dirname, join } from "node:path";
 import { request, snapshot } from "../src/api";
 import { identity } from "../src/store";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { Message, ToolCall } from "@oh-my-pi/pi-ai";
 import { streamStep } from "../src/steps";
 
@@ -120,11 +122,48 @@ async function interrupt(messages: Message[]) {
 	return { text: text(last) };
 }
 
+// OMP assigns overflow dynamically. Follow up with the actual threaded
+// children, not whichever two happened to be last in the request.
+function parallel(messages: Message[]) {
+	const request = messages.map(text).join("\n").match(/parallel (haiku|helium) ([a-f0-9]{8})/);
+	assert.ok(request, "Run live/parallel.ts");
+	const [, model, tag] = request;
+	const names = [..."ABCDEFGHIJ"].map(suffix => `Lane${suffix}`);
+	const results = messages.filter(m => m.role === "toolResult");
+	const last = results.at(-1);
+	if (!last) return call("task", {
+		context: "Independent identity checks. No commands, edits, or tools.",
+		tasks: names.map(name => ({ name, agent: `omni-${model}:low`, solutionSpace: "One short reply.",
+			task: `Remember code ${tag}-${name}. Reply exactly FIRST ${tag}-${name}.` })),
+		wake: "all",
+	});
+	if (last.isError) throw new Error(`${last.toolName}: ${text(last)}`);
+	if (last.toolName === "task" || last.toolName === "write" ||
+		last.toolName === "wait" && /## Still Running|No reply within/.test(text(last))) return call("wait");
+	const registry = AgentRegistry.global();
+	const lanes = names.map(name => {
+		const session = registry.get(name)?.session;
+		assert.ok(session, `No live session for ${name}`);
+		return { name, session: session.sessionManager.getSessionId(), remote: !isLocalAgentSession(session) };
+	});
+	const threaded = lanes.filter(lane => lane.remote);
+	assert.ok(threaded.length >= 2, "Need OMP worker threads enabled and ten concurrent tasks");
+	const writes = results.filter(m => m.toolName === "write").length;
+	if (last.toolName === "wait") return call("omni_transcript", writes ? { agent: threaded[writes - 1].name } : {});
+	if (!writes) {
+		const roster = text(last);
+		const missing = names.find(name => !roster.includes(`${name} · completed · omni-${model} ·`));
+		if (missing) throw new Error(`Not waking a failed batch. ${missing}: ${results.filter(r => r.toolName === "wait").map(text).join("\n").slice(-1800)}`);
+	}
+	if (writes === threaded.length) return { text: JSON.stringify(lanes) };
+	return call("write", { path: `agent://${threaded[writes].name}`, content: "No tools. Reply SECOND followed by the exact code you remember." });
+}
+
 // Test-only coordinator. Runs the host's real task and wait tools, with no model calls for planning or titles.
 export default function coordinator(pi: ExtensionAPI) {
 	pi.registerProvider("coord", {
 		api: "coord-workflow", baseUrl: "http://127.0.0.1", apiKey: "local-workflow",
-		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
+		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt", "parallel"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
 			contextWindow: 128_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
 		streamSimple(model, context, options = {}) {
 			return streamStep(model, options.signal, async () => {
@@ -136,6 +175,7 @@ export default function coordinator(pi: ExtensionAPI) {
 				const results = context.messages.filter(m => m.role === "toolResult");
 				if (model.id === "blocked") return blocked(context.messages);
 				if (model.id === "interrupt") return interrupt(context.messages);
+				if (model.id === "parallel") return parallel(context.messages);
 				if (model.id === "batch") {
 					const reopen = context.messages.findLastIndex(m => m.role === "user" && text(m).includes("Inspect retained activity"));
 					if (reopen !== -1) {

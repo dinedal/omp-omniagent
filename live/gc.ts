@@ -38,6 +38,8 @@ try {
 	assert.equal(await child.exited, 0);
 	const [vm] = (await containers()).values();
 	assert.ok(vm?.owned && vm.state === "running" && vm.owner === child.pid, "Expected the labelled, mounted worker of the exited child");
+	await assert.rejects(stopContainer(vm.id, false, { ...vm, work: join(vm.work, "different") }), /foreign or changed/);
+	assert.equal((await containers()).get(vm.id)?.state, "running");
 	assert.equal((await workerVMs(join(root, "other-profile"))).size, 0);
 	const jobPath = join(project, vm.id, "job.json");
 	const job = JSON.parse(readFileSync(jobPath, "utf8")) as Job;
