@@ -9,7 +9,7 @@ import { claudeQuota, geminiUsage } from "../src/quota";
 const basic = ["low", "medium", "high"];
 const gemini = [...basic, "xhigh"];
 const claude = [...gemini, "max"];
-const { effortFor, models, selector, taskAgent, get } = catalogFor([
+const { effortFor, models, selector, taskAgent, get, help } = catalogFor([
 	{ family: "neon", model: "gemini-4-neon", label: "Gemini Neon", levels: gemini, primary: true },
 	{ family: "helium", model: "gemini-helium", label: "Gemini Helium", levels: gemini, primary: true },
 	{ family: "carbon", model: "gemini-4-carbon", label: "Gemini Carbon", levels: basic, primary: true },
@@ -149,6 +149,27 @@ test("task routing accepts provider spellings but never drops an explicit effort
 	expect(() => taskAgent({ agent: "omni-carbon:xhigh" })).toThrow("Supported: low, medium, high");
 	expect(() => taskAgent({ agent: "omni-carbon-high" })).toThrow("omni_transcript");
 	expect(() => taskAgent({ agent: "omnigent/helium" }, true)).toThrow("isolation");
+});
+
+test("explicit task and agent URL requests never silently exceed the worker's inherited effort", () => {
+	for (const role of ["omni-carbon", "omni-fable"]) {
+		const high = `${role}:high`;
+		const cap = ThinkingLevel.Medium;
+		expect(() => taskAgent({ agent: high }, false, cap)).toThrow(`${high} would run at medium`);
+		expect(() => selector(high, cap)).toThrow("task.capEffortAtParent");
+		expect(() => effortFor(role, "high", cap)).toThrow(`${high} would run at medium`);
+		expect(taskAgent({ agent: high }, false, ThinkingLevel.High)).toBe(high);
+		expect(selector(high)?.level).toBe(ThinkingLevel.High);
+		expect(effortFor(role, "high", ThinkingLevel.High)).toBe("high");
+		expect(effortFor(role, "low", cap)).toBe("low");
+		expect(effortFor(role, "auto", cap)).toBe("auto");
+		expect(taskAgent({ agent: role }, false, cap)).toBe(role);
+		expect(selector(`${role}:low`, ThinkingLevel.Minimal)?.level).toBe(ThinkingLevel.Low);
+	}
+	expect(help(ThinkingLevel.Medium)).toMatch(/omni-carbon .*default medium · low, medium\n/);
+	expect(help(ThinkingLevel.High)).toMatch(/omni-fable .*default medium · low, medium, high\n/);
+	expect(help(ThinkingLevel.Off)).toMatch(/omni-carbon .*default low · low\n/);
+	expect(help()).toMatch(/omni-fable .*low, medium, high, xhigh, max/);
 });
 
 test("only offered effort/model pairs reach the harness", () => {

@@ -45,7 +45,7 @@ test("a picker refresh adds new native roles and drops removed versions from tas
 			expect(live.has(`omni-${id}`)).toBeFalse();
 			expect(fresh.selector(`omni-${id}`)).toBeUndefined();
 			expect(fresh.models.some(m => m.id === id)).toBeFalse();
-			expect(fresh.help).not.toContain(`omni-${id} ·`);
+			expect(fresh.help()).not.toContain(`omni-${id} ·`);
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 });

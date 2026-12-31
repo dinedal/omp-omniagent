@@ -2,6 +2,9 @@ import { appendFileSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { cfgTaskCapEffortAtParent } from "@oh-my-pi/pi-coding-agent/task/settings";
+import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
 import { api, dashboard, localHost, snapshot, trustedWorkspace } from "./src/api";
 import { endsRunOnYield } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
@@ -32,6 +35,7 @@ interface Owner {
 	parent?: Owner;
 	agent?: string;
 	readOnlyAgent?: boolean;
+	parentEffortCeiling?: Effort;
 	selected?(): string | undefined;
 	batch?: Batch;
 	children: Map<string, Batch>;
@@ -49,10 +53,20 @@ export default async function omnigent(pi: ExtensionAPI) {
 	const owner: Owner = { workers, report, children: new Map() };
 	const groups = new Map<string, Batch>();
 	const spawnLevels = new Map<string, Map<number, string>>();
-	function selected(id: string) {
+	function childFor(id: string) {
 		for (const child of owners.values()) {
-			if (child.parent === owner && child.agent === id) return child.selected?.();
+			if (child.parent === owner && child.agent === id) return child;
 		}
+	}
+	function selected(id: string) {
+		return childFor(id)?.selected?.();
+	}
+	function spawnCeiling(ctx: ExtensionContext) {
+		const level = pi.getThinkingLevel();
+		if (!level || level === "inherit") return;
+		const session = AgentRegistry.global().get(ctx.agent.id)?.session;
+		if (session && isLocalAgentSession(session) && !cfgTaskCapEffortAtParent.get(session.settings)) return;
+		return level;
 	}
 	function report(session: string, event: string, detail: string) {
 		const ui = owner.parent?.ui ?? owner.ui;
@@ -82,7 +96,10 @@ export default async function omnigent(pi: ExtensionAPI) {
 		if (ctx.agent.kind === "sub") {
 			owner.agent = ctx.agent.id;
 			// Honor OMP's declared role restriction, never infer permissions from task prose.
-			owner.readOnlyAgent = ctx.sessionManager.getBranch().find(e => e.type === "session_init")?.readOnly;
+			const init = ctx.sessionManager.getBranch().find(e => e.type === "session_init");
+			owner.readOnlyAgent = init?.readOnly;
+			// A live worker retains its launch ceiling even if the parent changes effort.
+			owner.parentEffortCeiling = init?.parentEffortCeiling;
 			owner.selected = () => {
 				const model = ctx.models.current();
 				if (model?.provider !== "omnigent") return;
@@ -166,30 +183,34 @@ export default async function omnigent(pi: ExtensionAPI) {
 
 	// OMP reserves an agent ID per spawn. Only siblings explicitly routed through
 	// this provider share a verification gate; unrelated task tools are unchanged.
-	pi.on("tool_call", event => {
+	pi.on("tool_call", (event, ctx) => {
 		const input = event.input as Record<string, unknown>;
 		// Keep native write as the sole authority for targeting, ownership,
 		// permissions, policy, effort ceilings and the selection receipt.
 		if (event.toolName === "write" && typeof input.content === "string") {
 			const target = /^agent:\/\/([^/?#]+)\/(model|effort)$/.exec(String(input.path));
 			if (!target) return;
-			const current = selected(target[1]);
+			const worker = childFor(target[1]);
+			const current = worker?.selected?.();
 			if (!current) return;
 			const raw = input.content.trim();
 			try {
-				const content = target[2] === "model" ? roster.catalog.selector(raw)?.canonical : roster.catalog.effortFor(current.split(":")[0], raw);
+				const cap = worker.parentEffortCeiling;
+				const content = target[2] === "model" ? roster.catalog.selector(raw, cap)?.canonical :
+					roster.catalog.effortFor(current.split(":")[0], raw, cap);
 				if (content && content !== input.content) return { input: { ...input, content } };
-				if (!content && /^(omni-|omnigent\/)/i.test(raw)) return { block: true, reason: roster.catalog.help };
+				if (!content && /^(omni-|omnigent\/)/i.test(raw)) return { block: true, reason: roster.catalog.help(cap) };
 			} catch (error) { return { block: true, reason: String(error) }; }
 			return;
 		}
 		if (event.toolName !== "task") return;
 		const tasks = Array.isArray(input.tasks) ? input.tasks : [input];
 		const levels = new Map<number, string>();
+		const ceiling = spawnCeiling(ctx);
 		let count = 0;
 		for (const [i, t] of tasks.entries()) {
 			try {
-				const choice = roster.catalog.taskAgent(t, !!input.isolated);
+				const choice = roster.catalog.taskAgent(t, !!input.isolated, ceiling);
 				if (choice === undefined) continue;
 				count++;
 				if (choice && (choice !== t.agent || choice.includes(":"))) levels.set(i, choice);
@@ -308,7 +329,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 		trustedWorkspace();
 		if (ctx.agent.kind !== "main" || !owner.transcripts) throw new Error("Only the OMP orchestrator can inspect its native workers");
 		const history = owner.transcripts.view(query, taskRoster(ctx), selected);
-		return query.agent ? history : `${history}\n${roster.catalog.help}`;
+		return query.agent ? history : `${history}\n${roster.catalog.help(spawnCeiling(ctx))}`;
 	}
 
 	// Coordinator tools are not exposed by the MCP bridge to sandboxed workers.
@@ -381,7 +402,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 					if (!ctx.isIdle()) throw new Error("Refresh native models between turns");
 					await refresh(ctx, true);
 				}
-				ctx.ui.notify([...roster.notes, roster.catalog.help].join("\n"));
+				ctx.ui.notify([...roster.notes, roster.catalog.help(spawnCeiling(ctx))].join("\n"));
 				return;
 			}
 			const choice = roster.catalog.selector(action);

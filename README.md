@@ -28,6 +28,8 @@ Use `omni-agy` for Gemini Neon Medium, `omni-claude` for Opus 5.6 Medium, or `om
 
 For an orchestrator, `omni_transcript({})` lists installed roles and a launch example. Put the role and effort together in `tasks[].agent`, e.g. `omni-carbon:high`, not in separate model or effort fields. Use the task tool and `wait`, not a nested `omp -p`. A fresh worker sees **committed HEAD only**. Use relative paths and paste the relevant contents of untracked plans or uncommitted edits into `context` or `task`.
 
+**Effort limits:** OMP defaults to `task.capEffortAtParent: true`. With a medium parent, `omni-carbon:high` and `omni-fable:high` are rejected before the batch starts, not run at medium. Set `/effort high` on the parent **before spawning** for high workers. Existing workers keep their launch ceiling, including on `agent://Name/effort` and `agent://Name/model` writes. `/omni models` and `omni_transcript({})` list the levels available for new tasks. The plugin never changes your OMP policy.
+
 AGY defaults to native `--mode auto`: AGY approves edits and commands it considers safe. It can still ask for review; this is not a permission bypass. Prompt wording never changes the mode. Only an explicitly read-only OMP agent definition, `/btw` or compaction uses `plan`. Idle sessions with the old plugin default switch to `auto` when resumed; running jobs aren't interrupted.
 
 `omni_transcript({agent:"Writer"})` shows approval status and whether the worker requested its assignment. Review remaining approvals in the linked terminal. If dispatch is unconfirmed, inspect the linked session and `/omni status`. Do not resend, detach or discard work that may still be running.
