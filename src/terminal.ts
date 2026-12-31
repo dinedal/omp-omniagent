@@ -97,7 +97,7 @@ async function sendOnce(id: string, model: string, signal: AbortSignal, action: 
 	const abort = () => reject(signal.reason);
 	signal.addEventListener("abort", abort, { once: true });
 	let sent = false;
-	socket.onclose = socket.onerror = () => reject(new Error("Omnigent terminal disconnected; check agy before retrying"));
+	socket.onclose = socket.onerror = () => reject(new Error("Omnigent terminal disconnected; inspect the AGY terminal"));
 	socket.onmessage = event => {
 		if (typeof event.data === "string" || signal.aborted) return;
 		if (sent) {
@@ -108,7 +108,7 @@ async function sendOnce(id: string, model: string, signal: AbortSignal, action: 
 		const draft = action.kind === "submit" ? action.prompt : undefined;
 		if (!matchesComposer(seed, model, draft, action.kind === "cancel", action.kind !== "cancel" && action.readOnly)) {
 			reject(action.kind === "paste" ? new NotReady("agy composer is not empty or ready; no input sent") :
-				new Error(`Could not verify agy ${action.kind}; inspect the terminal before retrying`));
+				new Error(`Could not verify agy ${action.kind}; inspect the terminal`));
 			return;
 		}
 		sent = true;
@@ -117,7 +117,7 @@ async function sendOnce(id: string, model: string, signal: AbortSignal, action: 
 			const payload = action.kind === "paste" ? `\x1b[200~${action.prompt}\x1b[201~` : action.kind === "submit" ? "\r" : "\x1b";
 			socket.send(encoder.encode(payload));
 		} catch {
-			reject(new Error("agy terminal write failed; check agy before retrying"));
+			reject(new Error("AGY terminal write failed; inspect the terminal"));
 		}
 	};
 	try {

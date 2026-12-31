@@ -11,7 +11,7 @@ function render(file: string, { id, name, level }: Profile) {
 		throw new Error(`Invalid agent effort: ${level}`);
 	}
 	const label = name.replace(/[\s\p{Cc}]+/gu, " ").trim().replace(" · ", " with ");
-	const description = `Delegate a coding assignment to ${label}${level ? ` at ${level} effort` : ""}.`;
+	const description = `${label}${level ? ` at ${level} effort` : ""}. Private checkout of committed HEAD; inline uncommitted inputs.`;
 	const body = `name: omni-${id}
 description: ${JSON.stringify(description)}
 model: omnigent/${id}${level ? `:${level}` : ""}

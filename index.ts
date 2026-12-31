@@ -5,7 +5,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { refreshAgentDiscovery } from "@oh-my-pi/pi-coding-agent/task";
 import { api, dashboard, localHost, snapshot, trustedWorkspace } from "./src/api";
 import { endsRunOnYield } from "@oh-my-pi/pi-coding-agent/task/yield-sections";
-import { planRoute, routeFor, workerHelp } from "./src/models";
+import { launchHelp, planRoute, routeFor, workerHelp } from "./src/models";
 import { discover } from "./src/discovery";
 import { usageProvider, usageReport } from "./src/quota";
 import { streamStep } from "./src/steps";
@@ -185,16 +185,11 @@ export default async function omnigent(pi: ExtensionAPI) {
 		const levels = new Map<number, string>();
 		let count = 0;
 		for (const [i, t] of tasks.entries()) {
-			const role = typeof t?.agent === "string" && /^(?:omni-|(?:carbon|fable|opus\d+|open56)(?::|$))/.test(t.agent);
-			if (!role && !/^omnigent\//.test(t?.model)) continue;
-			if (input.isolated || t.isolated) return { block: true, reason: "Omnigent already isolates its worktrees. Remove nested task isolation." };
 			try {
-				const choice = role ? roster.catalog.selector(t.agent) : undefined;
-				if (!choice && !/^omnigent\//.test(t.model)) continue;
+				const choice = roster.catalog.taskAgent(t, !!input.isolated);
+				if (choice === undefined) continue;
 				count++;
-				if (!choice || choice.canonical === t.agent && !choice.effort) continue;
-				if (t.model || t.effort) return { block: true, reason: "Use just the omni-…:level agent kind, without an additional model or effort." };
-				levels.set(i, choice.canonical);
+				if (choice && (choice !== t.agent || choice.includes(":"))) levels.set(i, choice);
 			} catch (error) { return { block: true, reason: String(error) }; }
 		}
 		if (count > 1) groups.set(event.toolCallId, { id: crypto.randomUUID(), size: count });
@@ -317,7 +312,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 	const { Type } = pi.typebox;
 	pi.registerTool({
 		name: "omni_transcript", label: "Omnigent worker history", approval: "read",
-		description: "List available omni-* agents, models, effort levels and running or finished workers. Pass agent for native activity after VM removal too. OMP task/IRC: history://Name?detail=full. Spawn with tasks[].agent = omni-<name>[:effort]; change a child via write agent://Name/model or agent://Name/effort.",
+		description: `Call with {} for available omni-* workers, efforts, a launch example and running or finished jobs. ${launchHelp} Pass agent for native activity and approval status. OMP task/IRC: history://Name?detail=full. Change a child via write agent://Name/model or agent://Name/effort.`,
 		parameters: Type.Object({
 			agent: Type.Optional(Type.String({ description: "Task name (Writer, not omni-claude), or a 16-character work ID for one run" })),
 			before: Type.Optional(Type.Integer({ minimum: 1, description: "Earlier than the returned event cursor" })),
@@ -353,7 +348,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 				ctx.ui.notify([
 					"/omni setup: build the bundled Claude worker image after starting Apple Container. Not needed for agy.",
 					"/omni models: installed worker names, efforts and controls. /omni refresh: rediscover both native model pickers now.",
-					"Spawn a worker with tasks[].agent = omni-<name>[:effort]. /omni <name>[:effort] changes THIS session instead.",
+					launchHelp,
+					"/omni <name>[:effort] changes THIS session instead. Use omni_transcript({}) for a task example.",
 					"When available, omni-auto uses Neon then Opus 5.6 on confirmed Gemini exhaustion. No retry of submitted work.",
 					"Both use private Git checkouts. agy runs on macOS; Claude only in Apple Container. Approvals stay in the live dashboard.",
 					"/omni status: work IDs and live sessions. /omni scope <dir>: narrow the writable path (. resets).",
@@ -462,7 +458,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 				const context = state?.last_total_tokens != null && state.context_window
 					? ` · last context: ${state.last_total_tokens.toLocaleString()} / ${state.context_window.toLocaleString()}` : "";
 				const url = link ?? (vm ? undefined : dashboard(binding.id));
-				return `${agent ? `${agent}: ` : ""}${selected} · ${state?.status ?? (busy ? "working" : "offline")}${unresolved ? " · unconfirmed" : ""} · observed: ${observed}${context}${url ? `\n${url}` : ""}`;
+				const status = state?.pending_elicitations?.length || state?.blocked_on ? "review native approval" : state?.status ?? (busy ? "working" : "offline");
+				return `${agent ? `${agent}: ` : ""}${selected} · ${status}${unresolved ? " · unconfirmed" : ""} · observed: ${observed}${context}${url ? `\n${url}` : ""}`;
 			}));
 			const status = await control(ctx.cwd, "status", signal).catch(error => `No worktree status: ${error.message}`);
 			ctx.ui.notify([status, ...rows].join("\n"));

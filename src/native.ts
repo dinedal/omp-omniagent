@@ -1,8 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
-import { assertTransport, request, snapshot, type Route, type Snapshot } from "./api";
+import { isAbsolute, join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { api, assertTransport, dashboard, request, snapshot, type Route, type Snapshot } from "./api";
 import { coordinationNames } from "./bridge";
+import { nativeEnv, omnigentPython } from "./pickers";
+
+const run = promisify(execFile);
 
 const claudeCoordination = coordinationNames.map(name => `mcp__omnigent__omp__${name}`).join(",");
 
@@ -33,6 +38,24 @@ function reaServer(guest: boolean) {
 			"inspect_analysis_view", "inspect_managed_artifact", "inspect_android_package", "inspect_apktool_client", "inspect_wasm_artifact"] };
 }
 
+// On macOS a single unrelated non-UTF-8 argv can make `pgrep -f` exit 3.
+// Omnigent then loses the agy RPC reader (including approvals) while its TUI
+// keeps working. Forward only LC_ALL to this runner, never the shared daemon.
+// Omnigent normalizes the terminal pane itself back to UTF-8.
+async function startAgy(binding: Binding, fresh: boolean, signal: AbortSignal) {
+	const { id, host, workspace } = binding;
+	const python = omnigentPython();
+	const args = ["-I", join(import.meta.dir, "agy_runner.py"), new URL(api).origin, host, id, workspace, fresh ? "fresh" : "resume"];
+	const env = { ...nativeEnv(), LC_ALL: "C", OMNIGENT_SESSION_ENV_PASSTHROUGH: "LC_ALL" };
+	const { stderr } = await run(python, args, { env, cwd: "/", signal, timeout: 100_000 }).catch(() => {
+		signal.throwIfAborted();
+		throw new Error(`Could not bind the local AGY runner. Check omni host status and ${dashboard(id)}. No prompt sent.`);
+	});
+	if (stderr.includes("OMNIGENT_SESSION_ENV_PASSTHROUGH")) {
+		throw new Error(`Omnigent did not receive the AGY reader environment. Check the local CLI and daemon versions at ${dashboard(id)}. No prompt sent.`);
+	}
+}
+
 export async function launch(options: Omit<Binding, "id"> & { rea?: boolean }, signal: AbortSignal, readOnly = false): Promise<Binding> {
 	const { workspace, host, url, route } = options;
 	assertTransport(route.harness, workspace);
@@ -51,13 +74,30 @@ export async function launch(options: Omit<Binding, "id"> & { rea?: boolean }, s
 		: ["--setting-sources", "user", "--permission-mode", readOnly ? "default" : "auto", "--strict-mcp-config",
 			"--add-dir", "/attachments", "--allowedTools", claudeCoordination, ...(readOnly ? ["--tools", "Read,Glob,Grep"] : [])];
 	const body = new FormData();
-	body.set("metadata", JSON.stringify({ host_id: host, workspace, terminal_launch_args, ...selection(route) }));
+	// Supplying host_id starts a runner immediately, before the per-session
+	// environment handoff. Follow the native CLI's create-then-bind path for AGY.
+	const agy = route.harness === "antigravity-native";
+	const target = agy ? { labels: { "omnigent.ui": "terminal", "omnigent.wrapper": "antigravity-native-ui" } } : { host_id: host, workspace };
+	body.set("metadata", JSON.stringify({ ...target, terminal_launch_args, ...selection(route) }));
 	const archive = new Bun.Archive({ "config.yaml": JSON.stringify(spec) }, { compress: "gzip" });
 	body.set("bundle", await archive.blob(), "agent.tar.gz");
 	const response = await request("/sessions", signal, { method: "POST", body });
 	const { session_id: id } = await response.json() as { session_id?: string };
 	if (!id || !/^[a-f0-9]{32}$/.test(id)) throw new Error("Omnigent returned an invalid session ID");
-	return { id, workspace, host, url, route };
+	const binding = { id, workspace, host, url, route };
+	if (agy) {
+		try {
+			await startAgy(binding, true, signal);
+			assertOwner(binding, await snapshot(id, signal));
+		} catch (error) {
+			// A bind timeout can leave the newly created runner online before
+			// the worker has a journal to clean it up. No input has been sent.
+			try { await stopIdle(binding, AbortSignal.timeout(16_000)); }
+			catch { throw new Error(`AGY startup failed. No prompt sent; check runner state at ${dashboard(id)}.`, { cause: error }); }
+			throw error;
+		}
+	}
+	return binding;
 }
 
 export function assertOwner(binding: Binding, state: Snapshot, external?: string) {
@@ -132,7 +172,8 @@ export async function prepare(binding: Binding, route: Route, signal: AbortSigna
 		await patched.body?.cancel();
 	}
 	if (!state.runner_online || changing) {
-		await event(id, "retry_session", signal);
+		if (route.harness === "antigravity-native") await startAgy(binding, false, signal);
+		else await event(id, "retry_session", signal);
 		state = await snapshot(id, signal);
 		assertOwner(binding, state, external);
 		if (state.model_override !== route.model || (state.reasoning_effort ?? undefined) !== route.effort) {

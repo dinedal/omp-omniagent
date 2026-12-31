@@ -152,6 +152,42 @@ test("terminal submit replaces POST and recovers from a missed completion", asyn
 	}
 });
 
+test("a long native approval followed by a late answer neither times out nor resubmits the task", async () => {
+	let now = 10_000;
+	let snapshots = 0;
+	const clock = spyOn(Date, "now").mockImplementation(() => now);
+	const approvals: boolean[] = [];
+	const mock = transport((path, body) => {
+		expect(body).toBeUndefined();
+		if (path === "/stream") return new Response(heartbeat.repeat(3));
+		if (path.startsWith("/items")) return Response.json({ data: path.endsWith("after=u") ? [assistant] : [user] });
+		now += 130_000;
+		if (++snapshots < 3) return Response.json({ ...idle, pending_elicitations: [{ id: "review" }] });
+		return Response.json(idle);
+	});
+	try {
+		const result = await turn({ ...args, resume: {}, onApproval: waiting => approvals.push(waiting) });
+		expect(result.text).toBe("answer");
+		expect(approvals).toEqual([true, false]);
+	} finally { mock.mockRestore(); clock.mockRestore(); }
+});
+
+test("an idle mirror timeout distinguishes missing prompts from missing answers without replay", async () => {
+	for (const seen of [false, true]) {
+		let now = 1;
+		const clock = spyOn(Date, "now").mockImplementation(() => now);
+		const mock = transport((path, body) => {
+			expect(body).toBeUndefined();
+			if (path === "/stream") { now += 121_000; return new Response(heartbeat); }
+			if (path.startsWith("/items")) return Response.json({ data: seen && path === "/items?" ? [user] : [] });
+			return Response.json(idle);
+		});
+		try {
+			await expect(turn({ ...args, resume: {} })).rejects.toThrow(seen ? "recorded the prompt" : "did not mirror the prompt");
+		} finally { mock.mockRestore(); clock.mockRestore(); }
+	}
+});
+
 test("abort after launch uses an independent interrupt and verifies idle", async () => {
 	const calls: string[] = [];
 	const mock = transport((path, body) => {

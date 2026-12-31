@@ -98,7 +98,13 @@ export class Transcripts {
 		const append = (id: string, body: string) => db.query("INSERT OR IGNORE INTO events(work,event,body) VALUES (?,?,?)").run(work, id, body);
 		append(`turn:${key}`, `turn: omni-${profile} → ${native}`);
 		const commands = new Set<string>();
+		const status = (value: string) => db.query("UPDATE runs SET status=?, updated=? WHERE work=?").run(value, Date.now(), work);
 		return {
+			brief() { append(`brief:${key}`, "Native worker requested the OMP assignment (omp__brief)."); },
+			approval(waiting: boolean, link: string) {
+				// A guest's dashboard URL is valid only while that guest is running.
+				status(waiting ? `approval required: ${link}` : "running");
+			},
 			item(item: NativeItem) {
 				if (!item.id || item.is_meta || item.status === "in_progress") return;
 				if (item.type === "message" && item.role === "assistant") {
@@ -115,9 +121,7 @@ export class Transcripts {
 			observed(value: string) {
 				append(`reported:${key}`, `reported: ${excerpt(value, 180)}`);
 			},
-			finish(status: string) {
-				db.query("UPDATE runs SET status=?, updated=? WHERE work=?").run(status, Date.now(), work);
-			},
+			finish: status,
 		};
 	}
 
@@ -129,10 +133,11 @@ export class Transcripts {
 		const matches = named ? runs.filter(r => r.agent.toLowerCase() === named || r.work === named) : runs;
 		const seen = new Set<string>();
 		const lines = matches.map(r => {
-			const state = r.status === "running" && !processAlive(r.pid) ? "interrupted" : r.status;
+			const live = r.status === "running" || r.status.startsWith("approval required:");
+			const state = live && !processAlive(r.pid) ? "interrupted" : r.status;
 			const next = !seen.has(r.agent) && selected?.(r.agent);
 			seen.add(r.agent);
-			const label = state === "running" ? "active" : "last route";
+			const label = live && state !== "interrupted" ? "active" : "last route";
 			return `${r.agent} · ${state} · omni-${r.profile} · ${label}: ${r.native}${next ? ` · selected: ${next} (next turn)` : ""} · work ${r.work} · history://${r.agent}?detail=full`;
 		});
 		for (const [id, role] of known) if ((!named || named === id.toLowerCase()) && !seen.has(id)) {

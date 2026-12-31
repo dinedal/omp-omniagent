@@ -9,7 +9,7 @@ import { claudeQuota, geminiUsage } from "../src/quota";
 const basic = ["low", "medium", "high"];
 const gemini = [...basic, "xhigh"];
 const claude = [...gemini, "max"];
-const { effortFor, models, selector, get } = catalogFor([
+const { effortFor, models, selector, taskAgent, get } = catalogFor([
 	{ family: "neon", model: "gemini-4-neon", label: "Gemini Neon", levels: gemini, primary: true },
 	{ family: "helium", model: "gemini-helium", label: "Gemini Helium", levels: gemini, primary: true },
 	{ family: "carbon", model: "gemini-4-carbon", label: "Gemini Carbon", levels: basic, primary: true },
@@ -133,6 +133,22 @@ test("worker selectors are permitted agent kinds; malformed efforts fail instead
 	for (const value of ["omni-auto:max", "omni-agy:", "haiku:mdeium", "opus:low:high"]) {
 		expect(() => selector(value)).toThrow(/Supported/);
 	}
+});
+
+test("task routing accepts provider spellings but never drops an explicit effort or takes over non-Omni roles", () => {
+	for (const agent of ["omni-carbon:high", "carbon:high", "omnigent/carbon:high"]) {
+		expect(taskAgent({ agent })).toBe("omni-carbon:high");
+	}
+	expect(taskAgent({ agent: "omni-carbon" })).toBe("omni-carbon");
+	expect(taskAgent({ agent: "omnigent/opus55" })).toBe("omni-opus55");
+	expect(taskAgent({ agent: "reviewer:high" })).toBeUndefined();
+	expect(taskAgent({ agent: "scout", isolated: true })).toBeUndefined();
+	expect(taskAgent({ agent: "reviewer:high", model: "omnigent/helium" })).toBeNull();
+	expect(() => taskAgent({ agent: "omni-carbon", effort: "high" })).toThrow("omni-carbon:high");
+	expect(() => taskAgent({ agent: "omni-claude", model: "omnigent/carbon" })).toThrow("tasks[].agent");
+	expect(() => taskAgent({ agent: "omni-carbon:xhigh" })).toThrow("Supported: low, medium, high");
+	expect(() => taskAgent({ agent: "omni-carbon-high" })).toThrow("omni_transcript");
+	expect(() => taskAgent({ agent: "omnigent/helium" }, true)).toThrow("isolation");
 });
 
 test("only offered effort/model pairs reach the harness", () => {

@@ -37,6 +37,12 @@ interface Active {
 	error?: Error;
 }
 
+function unconfirmed({ binding, work }: Journal) {
+	const where = binding.route.harness === "antigravity-native" ? ` Inspect ${dashboard(binding.id)} for approvals.` : "";
+	const history = work ? ` Check omni_transcript({agent:"${work.id}"}) and /omni status.` : " Check /omni status.";
+	return `Dispatch unconfirmed. Do not resend or detach.${where}${history}`;
+}
+
 export class Worker {
 	readonly store: Store;
 	journal?: Journal;
@@ -112,7 +118,10 @@ export class Worker {
 			tools: () => active.tools,
 			skill: this.scope.skill,
 			peer: this.scope.peer,
-			brief: () => active.assignment?.brief ?? failure("No active OMP assignment"),
+			brief: () => {
+				this.#record(active, () => active.record?.brief());
+				return active.assignment?.brief ?? failure("No active OMP assignment");
+			},
 			inbox: () => active.media.relay(active.steps.inbox()),
 			send: async (name, args, signal) => {
 				if (this.#active !== active || active.abort.signal.aborted || active.yielded) return failure("No active OMP turn");
@@ -130,7 +139,7 @@ export class Worker {
 		const kind = sessionKind(options);
 		const readOnly = kind !== "main";
 		const request = assignment({ ...context, tools: active.tools }, false, kind, previous?.last?.guidance);
-		if (pending && pending.key !== request.key) throw new Error("An earlier dispatch is unconfirmed. Check /omni status before /omni detach.");
+		if (pending && pending.key !== request.key) throw new Error(unconfirmed(previous));
 		if (previous?.last?.key === request.key) throw new Error("This OMP request has already completed; refusing to repeat it");
 		// Reconcile a journaled dispatch on the original harness only. The auto route
 		// must choose its execution platform *before* probing Claude model options.
@@ -221,11 +230,14 @@ export class Worker {
 			this.#record(active, () => active.record?.finish("completed"));
 			return result;
 		} catch (error) {
-			this.#record(active, () => active.record?.finish(signal.aborted ? "interrupted" : job.stage === "running" ? "failed" : job.stage));
-			interruptJob(job, error);
-			const message = error instanceof Error ? error.message : "Omnigent worker failed";
+			const unresolved = this.journal?.pending ? unconfirmed(this.journal) : undefined;
+			const status = signal.aborted ? "interrupted" : job.stage === "running" ? "failed" : job.stage;
+			this.#record(active, () => active.record?.finish(unresolved ? "unconfirmed" : status));
+			const reason = error instanceof Error ? error.message : "Omnigent worker failed";
+			const message = unresolved ? `${reason} ${unresolved}` : reason;
+			interruptJob(job, unresolved ? new Error(message) : error);
 			this.report("retained", `${job.id} · /omni status`);
-			throw new Error(`${message} · Work ${job.id} retained; see /omni status`, { cause: error });
+			throw new Error(`${message} · Work ${job.id} retained${unresolved ? "" : "; see /omni status"}`, { cause: error });
 		} finally {
 			this.#endpoint?.close();
 			this.#endpoint = undefined;
@@ -249,7 +261,11 @@ export class Worker {
 			cancel: agy ? cancelSignal => cancelAgy(id, route.model, transcript, cancelSignal, record.last?.external) : undefined,
 			onItem: item => { if (active.record) this.#record(active, () => active.record?.item(item)); },
 			onActivity: label => this.report("activity", label),
-			onApproval: () => this.report("approval", dashboard(id)),
+			onApproval: waiting => {
+				const link = dashboard(id);
+				this.#record(active, () => active.record?.approval(waiting, link));
+				if (waiting) this.report("approval", link);
+			},
 			onCancelled: () => {
 				delete record.pending;
 				this.store.save(record);

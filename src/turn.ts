@@ -11,7 +11,7 @@ interface TurnArgs {
 	cancel?: (signal: AbortSignal) => Promise<void>;
 	onActivity?: (label: string) => void;
 	onItem?: (item: NativeItem) => void;
-	onApproval?: (pending: unknown[]) => void;
+	onApproval?: (waiting: boolean) => void;
 	onCancelled?: () => void;
 	yielded?: () => boolean;
 	onSent?: (cursor: string | undefined, inputId: string | undefined) => void;
@@ -133,7 +133,8 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 	let started = false;
 	let blocked = false;
 	let blockedSince = 0;
-	let deadline = Date.now() + 120_000;
+	const deadline = Date.now() + 120_000;
+	let replyDeadline: number | undefined;
 	let answer: { text: string; responseId: string } | undefined;
 
 	function checkAuth(error?: NativeError) {
@@ -166,9 +167,10 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 			// Claude frequently opens and resolves a transient permission prompt by itself.
 			if (!blocked && (pending.length || Date.now() - blockedSince >= 1_500)) {
 				blocked = true;
-				onApproval?.(pending);
+				onApproval?.(true);
 			}
 		} else {
+			if (blocked) onApproval?.(false);
 			blocked = false;
 			blockedSince = 0;
 		}
@@ -181,13 +183,22 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 
 	async function reconcile() {
 		const s = await snapshot();
-		if (!idle(s)) return;
+		// Wait for two minutes of *continuous idle* without a reply. Work and
+		// human review do not consume the final transcript's delivery window.
+		if (!idle(s)) {
+			replyDeadline = undefined;
+			return;
+		}
+		replyDeadline ??= Date.now() + 120_000;
 		for (;;) {
 			// Claude's Stop hook can reach Omnigent before its last transcript
 			// batch. An assistant preamble followed by a tool is not the answer.
 			const history = await page(cursor ? `after=${encodeURIComponent(cursor)}` : "");
 			for (const item of history.data) {
-				if (item.status === "in_progress") return;
+				if (item.status === "in_progress") {
+					replyDeadline = undefined;
+					return;
+				}
 				cursor = item.id;
 				// Reconcile missing live events too. The transcript de-duplicates
 				// by native item ID; it never drives dispatch or completion.
@@ -216,12 +227,17 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 		}
 		if (answer || (started && args.yielded?.())) {
 			// A terminal yield has already delivered the result through OMP; no native prose is required.
-			const final = await state(base, signal);
-			if (!idle(final)) return;
+			const final = await snapshot();
+			if (!idle(final)) {
+				replyDeadline = undefined;
+				return;
+			}
 			const usage = resume ? undefined : usageDelta(before, final);
 			return { text: answer?.text ?? "", responseId: answer?.responseId, model: final.llm_model, external: final.external_session_id, usage };
 		}
-		if (Date.now() >= deadline) throw new Error("No matching Omnigent reply. Check the native terminal before retrying.");
+		if (Date.now() >= replyDeadline) throw new Error(started
+			? "Omnigent recorded the prompt but no final reply. Check the native terminal for an approval."
+			: "Omnigent did not mirror the prompt. The native worker may still be running or waiting for approval.");
 	}
 
 	try {
@@ -263,7 +279,7 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 						pendingId = receipt.pending_id;
 					}
 					if (inputId) onSent?.(cursor, inputId);
-					deadline = Date.now() + 120_000;
+					replyDeadline = Date.now() + 120_000;
 					continue;
 				}
 				if (event.type === "session.input.consumed" && pendingId && event.data?.cleared_pending_id === pendingId) {

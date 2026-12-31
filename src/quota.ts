@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open, realpath } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { guest } from "./container";
-import { agyProbe } from "./pickers";
-import { dirname, join } from "node:path";
+import { agyProbe, omnigentPython } from "./pickers";
+import { join } from "node:path";
 import { savePrivate, stateRoot } from "./store";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -74,9 +74,7 @@ export async function quota(signal?: AbortSignal) {
 // runs an unguarded `agy models` for a login warning. Never pass a key to OMP.
 let checkingLaunch: Promise<string> | undefined;
 async function agyMode() {
-	const cli = Bun.which("omni") ?? Bun.which("omnigent");
-	if (!cli) throw new Error("Omnigent CLI not found on PATH");
-	const python = join(dirname(await realpath(cli)), "python");
+	const python = omnigentPython();
 	const probe = `from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
 print("subscription" if resolve_antigravity_credentials() is None else "api-key")`;
 	try {

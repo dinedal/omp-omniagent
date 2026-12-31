@@ -33,6 +33,8 @@ function providerModel({ id, name, levels, level }: Profile): ProviderModelConfi
 	};
 }
 
+export const launchHelp = "Delegate with the task tool: tasks[].agent = omni-<name>[:effort]. Do not start nested omp or change the parent model. New workers see committed HEAD only; inline uncommitted plans and inputs in context or task. Use relative paths.";
+
 export function workerHelp(agent: string) {
 	return `Change only ${agent}: write agent://${agent}/model with an agent kind + optional effort, or agent://${agent}/effort with a level. Applies on its next native turn; no prompt sent.`;
 }
@@ -82,6 +84,21 @@ export function catalogFor(gemini: Pick[], claude: Pick[]) {
 		}
 		return { id, role, effort, level: (effort ?? entry.level ?? "off") as Depth | "off", canonical: effort ? `${role}:${effort}` : role };
 	}
+	function taskAgent(task: { agent?: string; model?: string; effort?: string; isolated?: boolean }, isolated = false) {
+		const name = typeof task?.agent === "string" ? task.agent.trim() : "";
+		const explicit = /^(omni-|omnigent\/)/i.test(name);
+		const choice = explicit || /^(carbon|fable|opus\d+|open56)(:|$)/i.test(name) ? selector(name) : undefined;
+		if (explicit && !choice) throw new Error("Unknown Omni worker. Call omni_transcript({}) for available tasks[].agent names and efforts, or /omni refresh.");
+		if (!choice && !/^omnigent\//.test(task?.model ?? "")) return;
+		if (isolated || task.isolated) throw new Error("Omni already uses private checkouts. Remove nested task isolation.");
+		if (choice && (task.model || task.effort)) {
+			const requested = task.effort ? selector(`${choice.role}:${task.effort}`) : choice;
+			throw new Error(`Use tasks[].agent = "${requested?.canonical}" without separate model or effort fields.`);
+		}
+		// A provider override on another role participates in isolation, but its agent kind belongs to OMP.
+		return choice?.canonical ?? null;
+	}
+
 	function effortFor(id: string, effort: string) {
 		const level = effort.trim().toLowerCase();
 		if (level === "auto") return level;
@@ -89,14 +106,17 @@ export function catalogFor(gemini: Pick[], claude: Pick[]) {
 		if (!choice) throw new Error(`No longer available: ${id}. Choose another worker model.`);
 		return choice.level;
 	}
+	const example = profiles[0];
 	const help = [
-		"Spawn with tasks[].agent = omni-<name>[:effort]. Use the returned task name (not the role) for controls.",
+		launchHelp,
+		example && `Example: task({i:"Checking package name",context:"Read-only",tasks:[{name:"Writer",agent:"omni-${example.id}${example.level ? `:${example.level}` : ""}",task:"Report the package name in package.json",solutionSpace:"One file, no edits"}]})`,
+		"Use wait for completion. If approval is required, ask the user to review the dashboard. Never resend an unconfirmed task.",
 		...profiles.map(m => `omni-${m.id} · ${m.name} · ${m.level ? `default ${m.level} · ${m.levels.join(", ")}` : "no effort control"}`),
 		profiles.length ? "OMP's parent ceiling and native limits apply; check the receipt." : "No native models found. Sign in to agy or Claude Code and run /omni refresh.",
 		workerHelp("Writer"),
 		'Use omni_transcript({agent:"Writer"}) for selected vs. native route. To continue, write the follow-up to agent://Writer when idle.',
-	].join("\n");
-	return { profiles, models: profiles.map(providerModel), get, selector, effortFor, help };
+	].filter(Boolean).join("\n");
+	return { profiles, models: profiles.map(providerModel), get, selector, taskAgent, effortFor, help };
 }
 
 export function select(entry: Profile, effort: string | undefined, geminiQuota: Quota) {

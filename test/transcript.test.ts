@@ -53,6 +53,25 @@ test("a running job is readable from a second reader; completed history survives
 	} finally { history.close(); }
 });
 
+test("a brief receipt survives a missing native feed and the approval link disappears when review ends", () => {
+	const book = new Transcripts(null);
+	const link = `http://127.0.0.1:6767/c/${"a".repeat(32)}`;
+	try {
+		const task = book.start("job", "Writer", "helium", agy, "task");
+		task.brief();
+		task.brief();
+		task.approval(true, link);
+		expect(book.view({})).toContain(`approval required: ${link}`);
+		task.approval(false, link);
+		expect(book.view({})).toContain("Writer · running");
+		task.finish("unconfirmed");
+		const history = book.view({ agent: "job" });
+		expect(history).toContain("Writer · unconfirmed");
+		expect(history).not.toContain(link);
+		expect(history.match(/omp__brief/g)).toHaveLength(1);
+	} finally { book.close(); }
+});
+
 test("hidden blocks, instructions, file contents, capabilities and recognized secrets never enter the activity view", () => {
 	const book = new Transcripts(null);
 	try {

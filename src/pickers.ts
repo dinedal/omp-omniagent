@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 export interface Pick {
@@ -15,6 +16,13 @@ export function nativeEnv() {
 	const { username, homedir: HOME } = userInfo();
 	return { PATH: `${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`,
 		USER: username, LOGNAME: username, HOME, SHELL: "/bin/sh" };
+}
+
+export function omnigentPython() {
+	const env = nativeEnv();
+	const cli = Bun.which("omni", env) ?? Bun.which("omnigent", env);
+	if (!cli) throw new Error("Install Omnigent with uv in a standard CLI location.");
+	return join(dirname(realpathSync(cli)), "python");
 }
 
 const efforts = ["low", "medium", "high", "xhigh", "max"];
