@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { dashboard, snapshot, trustedWorkspace } from "./api";
-import { workerVMs } from "./container";
+import { hasCheckpoint, workerVMs } from "./container";
 import { allowFollowUp, retainedWorker } from "./jobs";
 import { assertOwner, idle } from "./native";
 import { nativeEnv, omnigentPython } from "./pickers";
@@ -71,8 +71,9 @@ export async function resumeWorker(cwd: string, book: Transcripts, name: string,
 			// the saved conversation and idle state inside the guest on wake.
 			const vm = (await workerVMs(realpathSync(stateRoot()))).get(work);
 			const external = journal.cancelled?.external ?? journal.last?.external;
-			if (!vm?.owned || vm.state !== "stopped" || vm.work !== join(job.dir, "work") || !external) {
-				throw new Error("Cannot confirm a stopped, owned Claude container and native conversation. No prompt sent.");
+			const retained = vm ? vm.owned && vm.state === "stopped" && vm.work === join(job.dir, "work") : hasCheckpoint(job.dir);
+			if (!retained || !external) {
+				throw new Error("Cannot confirm the original stopped Claude container or checkpoint and native conversation. No prompt sent.");
 			}
 			signal.throwIfAborted();
 			return external;

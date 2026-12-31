@@ -1,4 +1,4 @@
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, networkInterfaces, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -142,11 +142,11 @@ async function state(id: string, expected?: WorkerVM) {
 		row.configuration.creationDate !== expected.created || row.status.startedDate !== expected.started || row.status.state !== expected.state)) {
 		throw new Error("Refusing to operate on a foreign or changed Apple container");
 	}
-	return row.status.state;
+	return row;
 }
 
 export async function stopContainer(id: string, remove = false, expected?: WorkerVM) {
-	const status = await state(id, expected);
+	const status = (await state(id, expected))?.status.state;
 	if (!status) return;
 	try {
 		if (status !== "stopped") await run(cli, ["stop", "-t", "2", name(id)], { timeout: 20_000 });
@@ -337,7 +337,64 @@ async function startHost(box: string, ssh: string[], signal: AbortSignal) {
 	} finally { child.stdout.destroy(); }
 }
 
-export async function connectGuest(job: Mounts, endpoint: string, signal: AbortSignal, readOnly = false) {
+export const checkpointName = "claude-home.tar.gz";
+const maxHome = 64 * 1024 * 1024;
+
+export function hasCheckpoint(dir: string) {
+	const file = lstatSync(join(dir, checkpointName), { throwIfNoEntry: false });
+	if (!file) return false;
+	if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() || (file.mode & 0o077) || !file.size || file.size > maxHome) {
+		throw new Error("Unsafe or incomplete Claude checkpoint");
+	}
+	return true;
+}
+
+// Treat the guest home as opaque bytes. No new writable host mount, host tar
+// extraction, root guest extraction, or whole-archive allocation in OMP.
+async function homeStream(id: string, file: string, signal: AbortSignal, args: string[], output = false) {
+	const fd = openSync(file, output ? "wx" : constants.O_RDONLY | constants.O_NOFOLLOW, 0o600);
+	try {
+		const child = Bun.spawn([cli, "exec", ...(output ? [] : ["-i"]), "-w", "/home/worker", name(id), ...asWorker, ...args],
+			{ stdin: output ? "ignore" : fd, stdout: output ? fd : "ignore", stderr: "ignore", signal });
+		if (await child.exited !== 0) throw new Error("Claude checkpoint transfer or verification failed");
+		if (output) fsyncSync(fd);
+	} finally { closeSync(fd); }
+}
+
+// Called only after stopIdle has confirmed that Claude has no active work.
+// The checkout is captured after VM stop; only an idle result may commit this
+// checkpoint and retire its disk under the project lock.
+export async function checkpointGuest(job: Mounts, external: string, abort: AbortSignal) {
+	const { id, dir } = job;
+	const signal = AbortSignal.any([abort, AbortSignal.timeout(30_000)]);
+	const running = await state(id);
+	if (running?.status.state !== "running" || workspace(running) !== join(dir, "work") || !/^[a-f0-9-]{32,36}$/i.test(external)) {
+		throw new Error("Cannot confirm the original Claude guest and conversation");
+	}
+	await guest(id, ["omni", "stop"], signal);
+	const path = join(dir, checkpointName);
+	const temp = `${path}.${randomUUID()}`;
+	const discard = () => rmSync(temp, { force: true });
+	try {
+		// Cap the output in the guest even when a tool filled the home directory.
+		await homeStream(id, temp, signal, ["/bin/bash", "-eo", "pipefail", "-c",
+			`/usr/bin/tar --one-file-system -czf - . | /usr/bin/head -c ${maxHome + 1}`], true);
+		if (lstatSync(temp).size > maxHome) throw new Error("Claude checkpoint exceeds 64 MiB");
+		await homeStream(id, temp, signal, ["/usr/bin/tar", "--wildcards", "-tzf", "-",
+			"./.omnigent/chat.db", `./.claude/projects/*/${external}.jsonl`]);
+		return { discard, async retire() {
+			const stopped = await state(id);
+			if (stopped?.status.state !== "stopped" || workspace(stopped) !== workspace(running) ||
+				stopped.configuration.creationDate !== running.configuration.creationDate) throw new Error("Claude guest changed");
+			renameSync(temp, path);
+			// Never force removal or stop a VM which has since been restarted.
+			await run(cli, ["delete", name(id)], { timeout: 20_000 });
+		} };
+	} catch (error) { discard(); throw error; }
+}
+
+export async function connectGuest(job: Mounts, endpoint: string, signal: AbortSignal, readOnly = false,
+	mode: "new" | "resume" | "pending" = "new") {
 	const port = Number(new URL(endpoint).port);
 	if (port < 1024 || port === 6767 || port === 6768 || !/^http:\/\/127\.0\.0\.1:\d+\/[0-9a-f-]{36}$/.test(endpoint)) {
 		throw new Error("Invalid OMP coordination port");
@@ -349,16 +406,32 @@ export async function connectGuest(job: Mounts, endpoint: string, signal: AbortS
 		if (scope.split("/").some(p => ["", ".", ".."].includes(p))) throw new Error("Invalid worker scope");
 		if (!readOnly) mounts.push(...mount(join(work, scope), `/workspace/${scope}`));
 	}
-	const status = await state(id);
+	const existing = await state(id);
+	const status = existing?.status.state;
+	if (existing && workspace(existing) !== work) throw new Error("Claude container checkout changed");
+	const saved = mode === "resume" && hasCheckpoint(dir);
 	if (!status) {
+		if (mode !== "new" && !saved) throw new Error("Original Claude container and checkpoint missing. No prompt sent.");
 		const image = await checkedImage(job.image, signal);
 		await run(cli, [...baseArgs(id), "--label", `${label}.owner=${process.pid}`, "--detach", ...mounts, image, uid, "runner"], { signal, timeout: 45_000 });
 	} else if (status === "stopped") await run(cli, ["start", name(id)], { signal });
 	else if (status !== "running") throw new Error("Apple worker is not ready");
-	const { startHost, ...channel } = await forward(id, port, signal);
+	const restoring = saved && !existing;
+	const { startHost, ...channel } = await forward(id, port, signal).catch(async error => {
+		if (restoring) await stopContainer(id, true);
+		throw error;
+	});
 	try {
+		const path = join(dir, checkpointName);
+		if (restoring) {
+			try { await homeStream(id, path, signal, ["/usr/bin/tar", "--no-same-owner", "--no-same-permissions", "-xzf", "-"]); }
+			catch (error) { await stopContainer(id, true); throw error; }
+		}
 		const { stdout } = await guest(id, ["hostname"], signal);
 		return { ...channel, hostname: stdout.trim(), workspace: join("/workspace", scope),
+			// Keep the only known-good snapshot through startup. A surviving VM
+			// takes precedence only after prepare() confirms its native identity.
+			consumeCheckpoint: saved ? () => rmSync(path) : undefined,
 			start: async () => {
 				if (status !== "running") await startHost();
 				for (;;) {

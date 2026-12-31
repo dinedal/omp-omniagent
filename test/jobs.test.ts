@@ -9,7 +9,7 @@ import { resumeWorker } from "../src/recovery";
 import { Transcripts } from "../src/transcript";
 import { collect } from "../src/gc";
 import { lockFile, LockBusy, project, savePrivate, stateRoot, Store } from "../src/store";
-import { baseImage } from "../src/container";
+import { baseImage, checkpointName } from "../src/container";
 import { manageImage } from "../src/images";
 import { skillReader } from "../src/skills";
 import { symlinkSync } from "node:fs";
@@ -209,6 +209,49 @@ async function completed(root: string, owner: string) {
 	await finishJob(item.job, signal());
 	return item;
 }
+
+test("an idle sibling is collectible after its batch merges, but not before", () => fixture(async (root, action) => {
+	await action("verify test -s lib/input");
+	const batch = { id: "mixed", size: 2 };
+	const reader = await beginJob(root, "reader", agy, { batch });
+	const writer = await beginJob(root, "writer", agy, { batch });
+	const exited = Bun.spawn(["/usr/bin/true"]);
+	await exited.exited;
+	reader.job.pid = exited.pid;
+	await finishJob(reader.job, signal());
+	const now = Date.now() + 8 * day;
+	assert.equal((await collect({ now })).removed, 0);
+	writeFileSync(join(writer.path, "lib/input"), "merged\n");
+	assert.match((await finishJob(writer.job, signal()))!, /Merged/);
+	assert.equal(readFileSync(join(root, "lib/input"), "utf8"), "merged\n");
+	assert.equal((await collect({ now })).removed, 1);
+	assert.ok(!existsSync(reader.path));
+}), 15000);
+
+test("idle-disk release requires a clean capture; only private checkpoints age out with the checkout", () => fixture(async (root, action) => {
+	await action("policy manual");
+	const exited = Bun.spawn(["/usr/bin/true"]);
+	await exited.exited;
+	const clean = await beginJob(root, "reader", "claude-native");
+	const edited = await beginJob(root, "author", "claude-native");
+	const unsafe = await beginJob(root, "unsafe", "claude-native");
+	const releases: string[] = [];
+	writeFileSync(join(edited.path, "lib/input"), "pending\n");
+	for (const { job } of [clean, edited, unsafe]) {
+		job.pid = exited.pid;
+		await finishJob(job, signal(), false, async () => { releases.push(job.id); });
+	}
+	assert.deepEqual(releases, [clean.job.id, unsafe.job.id]);
+	writeFileSync(join(clean.job.dir, checkpointName), "saved", { mode: 0o600 });
+	symlinkSync(join(edited.path, "lib/input"), join(unsafe.job.dir, checkpointName));
+	const now = Date.now() + 8 * day;
+	assert.equal((await collect({ now: now - 2 * day })).removed, 0);
+	assert.equal((await collect({ now, dryRun: true })).removed, 1);
+	assert.ok(existsSync(clean.path));
+	assert.equal((await collect({ now })).removed, 1);
+	assert.ok(!existsSync(clean.path) && existsSync(unsafe.path));
+	assert.equal(readFileSync(join(edited.path, "lib/input"), "utf8"), "pending\n");
+}), 15000);
 
 test("global GC respects live owners, project locks, age, dry-run and independent projects", () => fixture(async root => {
 	const other = join(dirname(root), "other");

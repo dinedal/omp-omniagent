@@ -12,7 +12,7 @@ import { cancelAgy, sendAgy } from "./terminal";
 import { observeClaude, requireClaudePin } from "./quota";
 import { Media } from "./media";
 import { beginJob, finishJob, interruptJob, type Batch, type Job } from "./jobs";
-import { checkContainer, connectGuest, stopContainer } from "./container";
+import { checkContainer, checkpointGuest, connectGuest, stopContainer } from "./container";
 import { followUp, type Transcripts } from "./transcript";
 
 export type Report = (event: string, detail: string) => void;
@@ -154,6 +154,10 @@ export class Worker {
 		});
 		this.#batch = undefined;
 		this.report("worktree", `${job.id} · ${claude ? "Apple Container" : "macOS"} · ${job.repo.branch}@${job.repo.base.slice(0, 10)}`);
+		let home: Awaited<ReturnType<typeof checkpointGuest>> | undefined;
+		const retainDisk = (error: unknown) => {
+			this.report("retained", `${job.id} · Claude VM retained · ${error instanceof Error ? error.message.split("\n")[0] : "checkpoint unavailable"}`);
+		};
 		try {
 			// The one-shot permit was consumed even if preparing the CLI fails.
 			if (resume) this.#record(active, () => this.scope.transcripts?.resumable(job.id, false));
@@ -168,7 +172,7 @@ export class Worker {
 			}
 			task.brief = active.media.relay(task.brief);
 			const { url } = this.#connect(active, fresh ? undefined : previous!.binding.url);
-			const execute = async (workspace: string) => {
+			const execute = async (workspace: string, consumeCheckpoint?: () => void) => {
 				if (kind !== "compact") {
 					let location = `Resolve file paths inside your private checkout ${JSON.stringify(workspace)}, never the parent checkout.`;
 					if (this.scope.rea && !restricted) location += " rea__ tools require absolute paths. Other REA operations: use the local rea CLI (--provider ghidra for native analysis).";
@@ -197,6 +201,7 @@ export class Worker {
 				});
 				try {
 					if (plan?.pin) await requireClaudePin(job.id, record.binding.id, route.model, startup);
+					consumeCheckpoint?.();
 					const answer = await this.#dispatch(record, job, active, route, task, restricted);
 					if (readOnly && record.last?.external) await archiveSummary(record.binding, record.last.external);
 					else await stopIdle(record.binding, AbortSignal.timeout(16_000));
@@ -215,10 +220,15 @@ export class Worker {
 			if (claude) {
 				let vm: Awaited<ReturnType<typeof connectGuest>> | undefined;
 				try {
-					vm = await connectGuest(job, url, startup, readOnly);
+					vm = await connectGuest(job, url, startup, readOnly, fresh ? "new" : pending ? "pending" : "resume");
 					await vm.start();
-					const workspace = vm.workspace;
-					result = await inGuest(vm, () => execute(workspace));
+					const { workspace, consumeCheckpoint } = vm;
+					result = await inGuest(vm, () => execute(workspace, consumeCheckpoint));
+					const external = this.journal?.last?.external;
+					if (!readOnly && !active.failedYield && external && !signal.aborted) {
+						try { home = await checkpointGuest(job, external, signal); }
+						catch (error) { retainDisk(error); }
+					}
 				} finally {
 					vm?.close();
 					this.link = undefined;
@@ -227,7 +237,8 @@ export class Worker {
 			} else result = await execute(path);
 			active.media.close();
 			if (active.failedYield) throw new Error("Worker reported an unsuccessful result; not integrating");
-			const outcome = await finishJob(job, signal, readOnly);
+			const retire = home?.retire;
+			const outcome = await finishJob(job, signal, readOnly, retire && (() => retire().catch(retainDisk)));
 			if (readOnly) { this.store.forget(); this.journal = undefined; }
 			if (outcome) {
 				this.report("integration", outcome);
@@ -246,6 +257,7 @@ export class Worker {
 			this.report("retained", `${job.id} · ${status} · /omni status`);
 			throw new Error(`${message} · Work ${job.id} retained${advice ? `. ${advice}` : "; see /omni status"}`, { cause: error });
 		} finally {
+			home?.discard();
 			this.#endpoint?.close();
 			this.#endpoint = undefined;
 		}

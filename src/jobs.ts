@@ -3,7 +3,7 @@ import { mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs"
 import { basename, join, relative, resolve } from "node:path";
 import type { Harness } from "./api";
 import { capture, createCheckout, dependencyInputs, integrate, repository } from "./checkout";
-import { stopContainer, type RuntimeImage } from "./container";
+import { hasCheckpoint, stopContainer, type RuntimeImage } from "./container";
 import { projectImage } from "./images";
 import { lockFile, processAlive, project, read, savePrivate, stateRoot, Store, type Journal } from "./store";
 import { CheckFailed, projectChecks, verifier } from "./verify";
@@ -182,6 +182,17 @@ async function remove(job: Job) {
 	rmSync(job.dir, { recursive: true, force: true });
 }
 
+// Save the end of the barrier before merged members disappear. Otherwise the
+// remaining idle members look like an unfinished batch to every future GC.
+function releaseBatch(peers: Job[]) {
+	const batch = peers[0]?.batch;
+	if (!batch || peers.length !== batch.size || peers.some(p => p.stage !== "idle" && p.stage !== "merged")) return;
+	for (const peer of peers) if (peer.stage === "idle") {
+		delete peer.batch;
+		save(peer);
+	}
+}
+
 async function publish(jobs: Job[], config: Settings, signal: AbortSignal) {
 	const [{ repo }] = jobs;
 	let tip: string;
@@ -214,6 +225,13 @@ async function publish(jobs: Job[], config: Settings, signal: AbortSignal) {
 		job.tip = tip;
 		delete job.reason;
 		save(job);
+	}
+	const batches = new Set(jobs.flatMap(j => j.batch ? [j.batch.id] : []));
+	if (batches.size) {
+		const all = list(repo.root);
+		for (const id of batches) releaseBatch(all.filter(p => p.batch?.id === id));
+	}
+	for (const job of jobs) {
 		try { await remove(job); }
 		catch { lines.push(`Cleanup retained ${job.id}; use /omni cleanup.`); }
 	}
@@ -222,7 +240,7 @@ async function publish(jobs: Job[], config: Settings, signal: AbortSignal) {
 
 // Must be called only after the native owner has stopped. The worker can never
 // submit a path list, a command or a branch to this gate.
-export async function finishJob(job: Job, signal: AbortSignal, readOnly = false) {
+export async function finishJob(job: Job, signal: AbortSignal, readOnly = false, onIdle?: () => Promise<void>) {
 	signal.throwIfAborted();
 	job.files = await capture(job.repo, job.dir);
 	return locked(job.repo.root, async () => {
@@ -234,13 +252,17 @@ export async function finishJob(job: Job, signal: AbortSignal, readOnly = false)
 		}
 		job.stage = job.files.length ? "ready" : "idle";
 		save(job);
+		if (job.stage === "idle") await onIdle?.();
 		const config = settings(job.repo.root);
 		const batch = job.batch;
 		const peers = batch ? list(job.repo.root).filter(j => j.batch?.id === batch.id) : [job];
 		// A correction by one member must retest the whole failed candidate.
 		// Never treat a conflict, incomplete turn or cancellation as a test failure.
 		const ready = peers.filter(p => p.stage === "ready" || p.stage === "checks-failed");
-		if (!ready.length) return;
+		if (!ready.length) {
+			if (batch) releaseBatch(peers);
+			return;
+		}
 		if (batch && (peers.length !== batch.size || peers.some(j => !["ready", "idle", "checks-failed"].includes(j.stage)))) {
 			return `Work ${job.id} isolated; waiting for the other workers. No partial merge.`;
 		}
@@ -253,7 +275,8 @@ export async function finishJob(job: Job, signal: AbortSignal, readOnly = false)
 
 function describe(job: Job) {
 	const stage = job.stage === "running" && !alive(job) ? "interrupted" : job.stage;
-	const platform = job.harness === "claude-native" ? `Apple Container · omp-claude-${job.id} · ${job.image?.name ?? "previous image"}` : "agy · macOS";
+	const platform = job.harness !== "claude-native" ? "agy · macOS" : hasCheckpoint(job.dir) ?
+		"Claude · checkpoint saved" : `Apple Container · omp-claude-${job.id} · ${job.image?.name ?? "previous image"}`;
 	return `${job.id}${job.agent ? ` (${job.agent})` : ""} · ${platform} · ${stage} · ${job.repo.branch}@${job.repo.base.slice(0, 10)} · ${job.repo.scope} · ${job.files.length} files${job.reason ? `\n${job.reason}` : ""}\n${join(job.dir, "work")}`;
 }
 

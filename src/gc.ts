@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import { HttpError, snapshot } from "./api";
-import { stopContainer, workerVMs, type WorkerVM } from "./container";
+import { checkpointName, hasCheckpoint, stopContainer, workerVMs, type WorkerVM } from "./container";
 import type { Job } from "./jobs";
 import { identity, lockFile, LockBusy, processAlive, savePrivate, statePath, stateRoot, type Journal } from "./store";
 
@@ -46,9 +46,10 @@ function entry(root: string, project: string, id: string): Entry {
 
 // An empty patch is insufficient: ignored files, stashes, staged-only work and
 // edits made after capture all count. Never run Git with a worker's config.
-async function pristine(dir: string) {
-	const names = readdirSync(dir);
-	if (names.some(n => !["origin.json", "job.json", "work", "attachments", "changes.patch"].includes(n))) return false;
+async function pristine({ dir, harness }: Job) {
+	const allowed = ["origin.json", "job.json", "work", "attachments", "changes.patch"];
+	if (harness === "claude-native" && hasCheckpoint(dir)) allowed.push(checkpointName);
+	if (readdirSync(dir).some(n => !allowed.includes(n))) return false;
 	const patch = lstatSync(join(dir, "changes.patch"), { throwIfNoEntry: false });
 	if (patch && (!patch.isFile() || patch.size)) return false;
 	const attachments = join(dir, "attachments");
@@ -122,7 +123,7 @@ async function reconcile(pass: Pass, project: string, id: string, item: Entry, e
 	}
 	if (owner.harness === "claude-native" && (!pass.vms || vm && vm.state !== "stopped")) return "VM not confirmed stopped";
 	if (ref && owner.harness === "antigravity-native" && !await nativeIdle(ref)) return "native session busy or unreachable";
-	if (!await pristine(owner.dir)) return "checkout changed";
+	if (!await pristine(owner)) return "checkout changed";
 	pass.signal.throwIfAborted();
 	if (!pass.dryRun) {
 		if (vm) await stopContainer(id, true, vm);
