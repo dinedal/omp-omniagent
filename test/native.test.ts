@@ -34,6 +34,7 @@ test("a busy, archived, mismatched or non-resumable native conversation must nev
 			{ status: "running" }, { pending_elicitations: [1] }, { pending_inputs: [1] }, { blocked_on: "approval" },
 			{ host_id: "other" }, { harness: "antigravity-native" }, { workspace: "/another" }, { archived: true },
 			{ external_session_id: null }, { background_work_running: true }, { background_task_count: 1 },
+			{ active_response_id: "other" }, { terminal_pending: true }, { status: "unknown" },
 		]) {
 			fetcher.mockClear();
 			fetcher.mockResolvedValueOnce(Response.json({ ...state, ...patch }));

@@ -130,7 +130,7 @@ export function catalogFor(gemini: Pick[], claude: Pick[]) {
 			launchHelp,
 			ceiling && `OMP parent ceiling for new workers: ${ceiling} (task.capEffortAtParent). Only available efforts are listed. Existing workers keep their launch ceiling.`,
 			example && `Example: task({i:"Checking package name",context:"Read-only",tasks:[{name:"Writer",agent:"omni-${example.id}",task:"Report the package name in package.json",solutionSpace:"One file, no edits"}]})`,
-			"Use wait for completion. If approval is required, ask the user to review the dashboard. Never resend an unconfirmed task.",
+			"Use wait. Native approval wakes the parent: ask the user to review the linked terminal. Keep input files outside .git. Never resend an unconfirmed task.",
 			...profiles.map(m => {
 				const levels = available(m, ceiling);
 				const level = m.level && levels.includes(m.level) ? m.level : levels.at(-1);
@@ -138,7 +138,7 @@ export function catalogFor(gemini: Pick[], claude: Pick[]) {
 			}),
 			!profiles.length && "No native models found. Sign in to agy or Claude Code and run /omni refresh.",
 			workerHelp("Writer"),
-			'Use omni_transcript({agent:"Writer"}) for selected vs. native route. To continue, write the follow-up to agent://Writer when idle.',
+			'Use omni_transcript({agent:"Writer"}) for selected vs. native route. Write to agent://Writer when idle. After confirmed interruption, inspect first and use omni_resume({agent:"Writer"}) before a new follow-up.',
 		].filter(Boolean).join("\n");
 	}
 	return { profiles, models: profiles.map(providerModel), get, selector, taskAgent, effortFor, help };

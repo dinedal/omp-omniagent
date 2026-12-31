@@ -96,6 +96,21 @@ test("only a running agy composer can accept Escape, never a modal, idle prompt,
 	}
 });
 
+test("a late first mirror can finish before cancellation without sending Escape or touching another input", async () => {
+	const id = "a".repeat(32);
+	const state = { id, runner_online: true, status: "idle", harness: "antigravity-native", model_override: helium, external_session_id: "original" };
+	const fetcher = spyOn(globalThis, "fetch");
+	try {
+		fetcher.mockResolvedValueOnce(Response.json(state)).mockResolvedValueOnce(Response.json({ data: [] }));
+		fetcher.mockResolvedValueOnce(Response.json(state)).mockResolvedValueOnce(Response.json({ data: [
+			{ role: "assistant", status: "completed" }, { role: "user", content: [{ text: "mine" }] },
+		] }));
+		await cancelAgy(id, helium, "mine", AbortSignal.timeout(1500), "original");
+		expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/items?"))).toHaveLength(2);
+		expect(fetcher.mock.calls.some(([url]) => String(url).includes("/terminals"))).toBeFalse();
+	} finally { fetcher.mockRestore(); }
+});
+
 test("never cancel another operator's message or replacement conversation", async () => {
 	const id = "a".repeat(32);
 	const state = { id, runner_online: true, status: "running", harness: "antigravity-native", model_override: helium, external_session_id: "original" };

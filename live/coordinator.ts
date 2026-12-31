@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
 import { watch } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { request, snapshot } from "../src/api";
+import { identity } from "../src/store";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import type { Message, ToolCall } from "@oh-my-pi/pi-ai";
 import { streamStep } from "../src/steps";
@@ -16,20 +19,112 @@ function text(m: Message) {
 
 // Trigger a read when the first real native session connects, before wait
 // delivers the batch. Watching avoids a sleep that depends on CLI startup time.
-async function firstSession() {
+async function firstSession(label = "session") {
 	const path = process.env.OMP_OMNIGENT_TRACE!;
-	const ready = () => existsSync(path) && readFileSync(path, "utf8").includes('"event":"session"');
+	const ready = () => {
+		if (!existsSync(path)) return false;
+		const trace = readFileSync(path, "utf8");
+		if (trace.includes(`"event":"${label}"`)) return true;
+		if (label === "tool" && trace.includes('"event":"completed"')) throw new Error("Fixture finished without an OMP tool request");
+		return false;
+	};
 	const events = watch(dirname(path), { signal: AbortSignal.timeout(75_000) });
 	try {
 		if (!ready()) for await (const event of events) if (event.filename === basename(path) && ready()) return;
 	} finally { await events.return?.(undefined); }
 }
 
+async function blocked(messages: Message[]) {
+	const marker = messages.map(text).join("\n").match(/Review fixture: ([0-9a-f]{8})/)?.[1];
+	assert.ok(marker);
+	const results = messages.filter(m => m.role === "toolResult");
+	const last = results.at(-1);
+	const agent = "Reviewer";
+	const file = `.git/omni-test/${marker}.txt`;
+	if (!last) return call("task", {
+		context: "Isolated approval notification test. No edits or commands.",
+		tasks: [{ name: agent, agent: "omni-helium:low", solutionSpace: "Exactly one native view_file request.",
+			task: `Use your native file viewer to read ${file} exactly once. If rejected, stop immediately and report DECLINED. Do not use any other file or shell tool.` }],
+	});
+	const path = process.env.OMP_OMNIGENT_TRACE!;
+	const events = () => readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line) as { event: string; detail: string });
+	if (last.toolName === "task") await firstSession("worktree");
+	const id = events().find(e => e.event === "worktree")!.detail.split(" ")[0];
+	assert.match(id, /^[0-9a-f]{16}$/);
+	const root = realpathSync(process.env.OMP_OMNIGENT_STATE_DIR!);
+	assert.match(root, /\/omp-omniagent-[^/]+\/bindings$/);
+	const work = join(root, identity(realpathSync(process.cwd())), id, "work");
+	if (last.toolName === "task") {
+		mkdirSync(dirname(join(work, file)));
+		writeFileSync(join(work, file), "test-only", { flag: "wx" });
+		return call("wait");
+	}
+	if (last.toolName === "wait") {
+		if (text(last).includes("blocked on native approval")) return call("write", { path: `agent://${agent}`, content: "This must not be delivered" });
+		if (text(last).includes("## Still Running")) return call("wait");
+		return call("omni_transcript", { agent });
+	}
+	if (last.toolName === "write") return call("omni_transcript", { agent });
+	if (!text(last).includes("approval required:")) return { text: text(last) };
+	// Only decline this synthetic read in this test's disposable checkout.
+	const session = new URL(events().find(e => e.event === "session")!.detail).pathname.slice(3);
+	const signal = AbortSignal.timeout(8000);
+	const state = await snapshot(session, signal);
+	assert.equal(state.workspace, work);
+	assert.equal(state.model_override, "gemini-helium-low");
+	assert.equal(state.pending_elicitations?.length, 1);
+	const pending = state.pending_elicitations![0] as { elicitation_id: string };
+	assert.match(pending.elicitation_id, /^elicit_agy_[a-f0-9]+$/);
+	assert.ok(JSON.stringify(pending).includes(file));
+	const response = await request(`/sessions/${session}/elicitations/${pending.elicitation_id}/resolve`, signal,
+		{ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "decline" }) });
+	await response.body?.cancel();
+	await firstSession("approval-cleared");
+	return call("wait");
+}
+
+async function interrupt(messages: Message[]) {
+	const marker = messages.map(text).join("\n").match(/Interrupt fixture: ([0-9a-f]{8})/)?.[1];
+	assert.ok(marker);
+	const results = messages.filter(m => m.role === "toolResult");
+	const last = results.at(-1);
+	const agent = "Reviewer";
+	if (!last) return call("task", {
+		context: "Isolated interruption and continuation test. No edits or commands.",
+		tasks: [{ name: agent, agent: "omni-helium:low", solutionSpace: "Wait for one message.",
+			task: `Remember tag ${marker}. Call omp__wait now for my next message, then answer it. No other tools.` }],
+	});
+	if (last.toolName === "task") {
+		await firstSession("tool");
+		return call("write", { path: `proc://${agent}/kill`, content: "" });
+	}
+	const writes = results.filter(m => m.toolName === "write").length;
+	if (last.toolName === "write") {
+		if (writes === 1) {
+			await firstSession("retained");
+			return call("omni_transcript", { agent });
+		}
+		if (writes === 2) return call("omni_resume", { agent });
+		if (last.isError) throw new Error(text(last));
+		return call("wait");
+	}
+	if (last.toolName === "wait") return /## Still Running|No reply within/.test(text(last)) ? call("wait") : call("omni_transcript", { agent });
+	if (last.toolName === "omni_resume") {
+		assert.match(text(last), /No prompt sent/);
+		return call("write", { path: `agent://${agent}`, content: "Without using any tools except yield, reply RESUMED and the tag you remember." });
+	}
+	if (writes === 1) {
+		assert.match(text(last), /Reviewer · interrupted/);
+		return call("write", { path: `agent://${agent}`, content: "This must not be delivered" });
+	}
+	return { text: text(last) };
+}
+
 // Test-only coordinator. Runs the host's real task and wait tools, with no model calls for planning or titles.
 export default function coordinator(pi: ExtensionAPI) {
 	pi.registerProvider("coord", {
 		api: "coord-workflow", baseUrl: "http://127.0.0.1", apiKey: "local-workflow",
-		models: ["handoff", "wake", "batch", "image"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
+		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
 			contextWindow: 128_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
 		streamSimple(model, context, options = {}) {
 			return streamStep(model, options.signal, async () => {
@@ -39,6 +134,8 @@ export default function coordinator(pi: ExtensionAPI) {
 				}
 				if (options.oneOff || !context.tools?.some(t => t.name === "task")) return { text: "Check inter-agent handoff" };
 				const results = context.messages.filter(m => m.role === "toolResult");
+				if (model.id === "blocked") return blocked(context.messages);
+				if (model.id === "interrupt") return interrupt(context.messages);
 				if (model.id === "batch") {
 					const reopen = context.messages.findLastIndex(m => m.role === "user" && text(m).includes("Inspect retained activity"));
 					if (reopen !== -1) {

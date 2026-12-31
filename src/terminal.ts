@@ -32,14 +32,15 @@ async function terminalTarget(id: string, model: string, action: Action, signal:
 	if (action.kind === "cancel") {
 		// The last operator prompt must be our turn, even if a dashboard
 		// operator has since sent another prompt in this same conversation.
-		if (!state.external_session_id || action.external && action.external !== state.external_session_id) {
-			throw new Error("Cannot confirm native agy conversation");
-		}
+		if (!state.external_session_id) throw new NotReady("Waiting for agy conversation identity");
+		if (action.external && action.external !== state.external_session_id) throw new Error("Cannot confirm native agy conversation");
 		const response = await request(`/sessions/${id}/items?type=message&order=desc&limit=32`, signal);
 		const { data } = await response.json() as { data: { role: string; content: { text?: string }[]; status: string }[] };
 		const input = data.find(row => row.role === "user");
-		if (input?.content.map(b => b.text).join("").trim() !== action.prompt) throw new Error("The active agy turn changed");
+		if (!input) throw new NotReady("Waiting for the first mirrored agy turn");
+		if (input.content.map(b => b.text).join("").trim() !== action.prompt) throw new Error("The active agy turn changed");
 		if (state.status === "idle" && data[0]?.role === "assistant" && data[0].status === "completed") return;
+		if (state.status === "idle") throw new NotReady("Waiting for agy to acknowledge the mirrored turn");
 		if (state.status !== "running") throw new Error("No running agy turn to cancel");
 	} else if (state.status !== "idle") {
 		throw new NotReady("Native agy is not idle; no input sent");
@@ -107,7 +108,7 @@ async function sendOnce(id: string, model: string, signal: AbortSignal, action: 
 		const seed = new TextDecoder().decode(event.data);
 		const draft = action.kind === "submit" ? action.prompt : undefined;
 		if (!matchesComposer(seed, model, draft, action.kind === "cancel", action.kind !== "cancel" && action.readOnly)) {
-			reject(action.kind === "paste" ? new NotReady("agy composer is not empty or ready; no input sent") :
+			reject(action.kind !== "submit" ? new NotReady("agy composer is not empty or ready; no input sent") :
 				new Error(`Could not verify agy ${action.kind}; inspect the terminal`));
 			return;
 		}
@@ -129,11 +130,23 @@ async function sendOnce(id: string, model: string, signal: AbortSignal, action: 
 	}
 }
 
+// Native tools can reach the MCP bridge before Omnigent mirrors the first
+// input. Retry only a read-only preflight that sent zero terminal bytes.
+async function whenReady(id: string, model: string, signal: AbortSignal, action: Exclude<Action, { kind: "submit" }>) {
+	for (;;) {
+		try { return await sendOnce(id, model, signal, action); }
+		catch (error) {
+			if (!(error instanceof NotReady)) throw error;
+			await delay(action.kind === "cancel" ? 250 : 750, undefined, { signal });
+		}
+	}
+}
+
 // Omnigent 0.27 has no native interrupt handler for terminal-driven agy.
 // Escape is valid only on the running composer, never a permission dialog.
 export async function cancelAgy(id: string, model: string, prompt: string, signal: AbortSignal, external?: string) {
 	if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("Invalid agy session ID");
-	await sendOnce(id, model, signal, { kind: "cancel", prompt, external });
+	await whenReady(id, model, signal, { kind: "cancel", prompt, external });
 }
 
 export async function sendAgy(id: string, model: string, prompt: string, signal: AbortSignal, dispatch?: () => void, readOnly = false): Promise<void> {
@@ -148,15 +161,7 @@ export async function sendAgy(id: string, model: string, prompt: string, signal:
 		// Cold CLI startup also competes with parallel workers. Wait for the actual
 		// composer, retrying only read-only probes that sent zero bytes.
 		const startup = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
-		for (;;) {
-			try {
-				await sendOnce(id, model, startup, { kind: "paste", prompt, readOnly });
-				break;
-			} catch (error) {
-				if (!(error instanceof NotReady)) throw error;
-				await delay(750, undefined, { signal: startup });
-			}
-		}
+		await whenReady(id, model, startup, { kind: "paste", prompt, readOnly });
 		// A successful paste is never repeated, even if the verification times out.
 		const verify = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
 		await delay(200, undefined, { signal: verify });

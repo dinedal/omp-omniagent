@@ -16,7 +16,7 @@ writeFileSync(join(two.path, "fixture"), "drop\n");
 await finishJob(one.job, signal);
 await finishJob(two.job, signal);
 const commands: [string, RegExp][] = [
-	["help", /gc --dry-run/], ["status", /Worktrees · manual · src/], [`diff ${one.job.id}`, /\+approved/],
+	["help", /\/omni resume Name\|work ID[\s\S]*gc --dry-run/], ["status", /Worktrees · manual · src/], [`diff ${one.job.id}`, /\+approved/],
 	["gc --dry-run", /dry run · all projects · 0 VM stops · 0 removals · 2 retained/],
 	["gc", /completed · all projects · 0 VM stops · 0 removals · 2 retained/],
 	["transcript", /No omni-\* workers recorded.*history:\/\//],

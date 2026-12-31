@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Steps } from "../src/steps";
-import { assignment, permittedTools, sessionKind } from "../src/assignment";
+import { assignment, continuation, permittedTools, sessionKind } from "../src/assignment";
 import { Store } from "../src/store";
 
 test("background completions cannot launch a CLI or enter the user's worker", () => {
@@ -113,6 +113,26 @@ test("include shared task context and all new follow-ups once, not the previous 
 	const handoff = assignment(context, true);
 	expect(handoff.brief.content[0]).toMatchObject({ text: expect.stringContaining("old answer") });
 	expect(handoff.key).toBe(followUp.key);
+});
+
+test("the first follow-up after interruption cannot concatenate or replay an earlier request", () => {
+	const context: Context = { messages: [{ role: "user", timestamp: 4, content: "original task" }] };
+	const { key } = assignment(context, false);
+	expect(() => continuation(context, [], key)).toThrow("replay");
+	context.messages.push({ role: "user", timestamp: 9, content: "finish the review", attribution: "agent" });
+	const next = continuation(context, [], key);
+	expect(next.prompt).toContain("finish the review");
+	expect(JSON.stringify(next.brief)).not.toContain("original task");
+});
+
+test("a native subagent never inherits the host file-tool base from OMP's role", () => {
+	const context: Context = {
+		systemPrompt: ["⁂ Role\nCheck the ledger.\n⁂ Coop\n# Working Directory\nFile tools resolve relative paths against `/host/parent`, inherited from the agent that spawned you; `cd` in bash does not change that.\nAssignment names another directory, checkout, worktree, or workspace? Use absolute paths inside it for every path-like field, overriding \"Prefer relative paths\".\n# Peers\nMessage Reviewer."],
+		messages: [{ role: "user", content: "Check the file. Keep /reference as plain text.", timestamp: 1 }],
+	};
+	const text = JSON.stringify(assignment(context, true).brief);
+	expect(text).not.toContain("/host/parent");
+	for (const retained of ["Check the ledger.", "Message Reviewer.", "Keep /reference as plain text."]) expect(text).toContain(retained);
 });
 
 test("deliver skills and project rules, not host-only commands, and refresh changed guidance", () => {

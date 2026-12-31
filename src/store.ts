@@ -10,6 +10,7 @@ export interface Journal {
 	work?: { id: string; source: string };
 	// Never persist prompt text or tool payloads. The frontier is saved before dispatch.
 	pending?: { key: string; cursor?: string; inputId?: string };
+	cancelled?: { key: string; external?: string };
 	last?: { key: string; responseId?: string; observed?: string; external?: string; effort?: string; guidance?: string };
 }
 
@@ -86,15 +87,17 @@ export class Store {
 		this.path = join(stateRoot(), identity(workspace, session) + ".json");
 	}
 
-	load(): Journal | undefined {
+	load() { return Store.read(this.path, this.workspace); }
+
+	static read(path: string, workspace: string): Journal | undefined {
 		let record: Journal;
-		try { record = JSON.parse(readFileSync(this.path, "utf8")); }
+		try { record = JSON.parse(readFileSync(path, "utf8")); }
 		catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 			throw new Error("Cannot read Omnigent binding; do not replay this task before checking its dashboard");
 		}
 		const binding = record?.binding;
-		if (!binding || (record.work?.source ?? binding.workspace) !== this.workspace ||
+		if (!binding || (record.work?.source ?? binding.workspace) !== workspace ||
 			(record.work && !/^[a-f0-9]{16}$/.test(record.work.id)) || !/^[0-9a-f]{32}$/.test(binding.id) || !binding.host ||
 			!["claude-native", "antigravity-native"].includes(binding.route?.harness) || !binding.url) {
 			throw new Error("Invalid Omnigent session binding");

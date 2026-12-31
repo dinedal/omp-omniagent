@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { test } from "bun:test";
+import { spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { beginJob, control, finishJob, interruptJob } from "../src/jobs";
+import { resumeWorker } from "../src/recovery";
+import { Transcripts } from "../src/transcript";
 import { collect } from "../src/gc";
 import { lockFile, LockBusy, project, savePrivate, stateRoot, Store } from "../src/store";
 import { baseImage } from "../src/container";
@@ -118,6 +120,67 @@ test("manual and never policies, scoped work, cancellation, concurrent ownership
 	await assert.rejects(action("discard ../repo"), /full work ID/);
 	await action(`discard ${next.job.id}`);
 }));
+
+test("rearm only an owned, idle conversation; retain its checkout, batch, policy and replay guard", () => fixture(async (root, action) => {
+	const store = new Store(root, "writer");
+	const book = new Transcripts(null);
+	const agent = "Writer", batch = { id: "peers", size: 2 };
+	await action("policy manual");
+	const { job, path } = await beginJob(root, store.path, agy, { agent, batch });
+	const session = "c".repeat(32), external = "original";
+	const route = { harness: agy, model: "gemini-helium-low" } as const;
+	const binding = { id: session, host: "local", workspace: path, url: "local", route };
+	const record = { binding, work: { id: job.id, source: root }, cancelled: { key: "interrupted", external } };
+	store.save(record);
+	const state = { id: session, host_id: binding.host, workspace: path, harness: agy, status: "idle",
+		external_session_id: external, runner_online: false, archived: false, terminal_pending: false };
+	const prepare = () => resumeWorker(root, book, agent, signal());
+	const calls = spyOn(globalThis, "fetch");
+	try {
+		await assert.rejects(prepare(), /this OMP session/);
+		book.start(job.id, agent, "helium", route, "interrupted").finish("interrupted");
+		await assert.rejects(prepare(), /No interrupted/);
+		writeFileSync(join(path, "partial"), "do not drop");
+		interruptJob(job, new Error("cancelled"));
+		await action("policy verified");
+		await action("scope lib");
+		await assert.rejects(prepare(), /scope/);
+		await action("scope .");
+		store.save({ ...record, pending: { key: "unconfirmed" } });
+		await assert.rejects(prepare(), /unconfirmed/);
+		store.save(record);
+		assert.equal(calls.mock.calls.length, 0);
+		for (const patch of [
+			{ external_session_id: "different" }, { host_id: "foreign" }, { archived: true }, { status: "running" },
+			{ pending_inputs: [1] }, { pending_elicitations: [1] }, { blocked_on: "permission" },
+			{ background_task_count: 1 }, { active_response_id: "running" }, { terminal_pending: true },
+		]) {
+			calls.mockResolvedValueOnce(Response.json({ ...state, ...patch }));
+			await assert.rejects(prepare());
+			assert.equal(book.latest(agent)?.status, "interrupted");
+		}
+		store.save({ binding, work: record.work });
+		calls.mockResolvedValueOnce(Response.json(state));
+		await assert.rejects(prepare(), /No saved AGY conversation/);
+		store.save(record);
+		calls.mockResolvedValueOnce(Response.json(state));
+		assert.match(await prepare(), /No prompt sent/);
+		assert.ok(calls.mock.calls.every(([url, init]) => String(url).endsWith("include_items=false&include_usage=false") && !init?.method));
+		assert.deepEqual(store.load(), record);
+		await action("cleanup");
+		await assert.rejects(action(`merge ${job.id}`), /Only captured/);
+		const args = { previous: job.id, binding: session, agent };
+		await assert.rejects(beginJob(root, store.path, agy, { ...args, binding: "wrong" }), /different worker/);
+		const next = await beginJob(root, store.path, agy, args);
+		assert.equal(next.path, path);
+		assert.equal(readFileSync(join(next.path, "partial"), "utf8"), "do not drop");
+		assert.deepEqual(next.resume, { session, external, key: "interrupted" });
+		assert.equal(next.job.policy, "manual");
+		assert.deepEqual(next.job.batch, batch);
+		interruptJob(next.job, new Error("stopped again"));
+		await assert.rejects(beginJob(root, store.path, agy, args), /Interrupted worker/);
+	} finally { calls.mockRestore(); book.close(); }
+}), 15000);
 
 test("a narrower approval or a failed peer prevents automatic publication", () => fixture(async (root, action) => {
 	await action("verify test -f other");

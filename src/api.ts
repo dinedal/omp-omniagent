@@ -84,6 +84,7 @@ export interface Snapshot {
 	context_window?: number | null;
 	reasoning_effort?: string;
 	status: string;
+	active_response_id?: string | null;
 	runner_online: boolean;
 	terminal_pending: boolean;
 	terminal_launch_args?: string[] | null;

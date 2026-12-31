@@ -20,12 +20,26 @@ export interface NativeItem {
 }
 
 interface Run { work: string; agent: string; profile: string; native: string; status: string; pid: number }
+
+function stateOf(run: Run) {
+	const live = run.status === "running" || run.status.startsWith("approval required:");
+	return live && !processAlive(run.pid) ? "interrupted" : run.status;
+}
+
+export function followUp({ agent, work, status }: Pick<Run, "agent" | "work" | "status">) {
+	const inspect = `omni_transcript({agent:"${work}"})`;
+	if (status.startsWith("approval required:")) return `${agent} is blocked on native ${status}. A message cannot approve it. Ask the user to review it.`;
+	if (status === "unconfirmed") return `${agent}: dispatch unconfirmed. Do not resend, detach or discard. Inspect ${inspect} and /omni status.`;
+	if (status === "interrupted" || status === "failed") {
+		return `${agent}: OMP stopped; native completion is not implied. Inspect ${inspect} before omni_resume({agent:"${work}"}). Do not repeat the assignment.`;
+	}
+}
 interface Row { seq: number; body: string }
 export interface Query { agent?: string; before?: number; limit?: number }
 
 // Store a view, not the raw Omnigent feed. In particular, brief/describe/inbox
 // results contain OMP instructions, attachments and private coordination data.
-function excerpt(input: string, max: number) {
+export function excerpt(input: string, max: number) {
 	const text = input.replaceAll(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "").trim();
 	if (/-----BEGIN [^\n]*PRIVATE KEY-----|(?:authorization|set-cookie|cookie)\s*:|\b(?:bearer|basic)\s+\S{8,}|(?:password|passwd|secret|api[_-]?key|token)\b["']?\s*[:=]|\b(?:oa_cred_|sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{8,}|:\/\/[^\s/]+@|https?:\/\/(?:localhost|127\.0\.0\.1):\d+\/[\da-f-]{32,}|\$\$SEC\d+\$\$/i.test(text)) return "[sensitive content omitted]";
 	return text.length > max ? `${text.slice(0, max)}… [truncated]` : text;
@@ -91,6 +105,18 @@ export class Transcripts {
 		return this.#db = db;
 	}
 
+	latest(name: string) {
+		const run = this.#open(false)?.query<Run & { key: string | null }, [string, string]>(
+			`SELECT *, (SELECT substr(event,6) FROM events WHERE work=runs.work AND event LIKE 'turn:%' ORDER BY seq DESC LIMIT 1) AS key
+			FROM runs WHERE agent=? COLLATE NOCASE OR work=? ORDER BY updated DESC, rowid DESC LIMIT 1`,
+		).get(name, name);
+		if (run) return { ...run, status: stateOf(run) };
+	}
+
+	resumable(work: string, armed: boolean) {
+		this.#open(false)?.query("UPDATE runs SET status=? WHERE work=?").run(armed ? "resumable" : "interrupted", work);
+	}
+
 	start(work: string, agent: string, profile: string, route: Route, key: string) {
 		const db = this.#open(true)!;
 		const native = [route.model, route.effort].filter(Boolean).join(" · ");
@@ -101,9 +127,9 @@ export class Transcripts {
 		const status = (value: string) => db.query("UPDATE runs SET status=?, updated=? WHERE work=?").run(value, Date.now(), work);
 		return {
 			brief() { append(`brief:${key}`, "Native worker requested the OMP assignment (omp__brief)."); },
-			approval(waiting: boolean, link: string) {
+			approval(waiting: boolean, link: string, summary?: string) {
 				// A guest's dashboard URL is valid only while that guest is running.
-				status(waiting ? `approval required: ${link}` : "running");
+				status(waiting ? `approval required: ${link}${summary ? ` · ${summary}` : ""}` : "running");
 			},
 			item(item: NativeItem) {
 				if (!item.id || item.is_meta || item.status === "in_progress") return;
@@ -133,11 +159,10 @@ export class Transcripts {
 		const matches = named ? runs.filter(r => r.agent.toLowerCase() === named || r.work === named) : runs;
 		const seen = new Set<string>();
 		const lines = matches.map(r => {
-			const live = r.status === "running" || r.status.startsWith("approval required:");
-			const state = live && !processAlive(r.pid) ? "interrupted" : r.status;
+			const state = stateOf(r);
 			const next = !seen.has(r.agent) && selected?.(r.agent);
 			seen.add(r.agent);
-			const label = live && state !== "interrupted" ? "active" : "last route";
+			const label = state === "running" || state.startsWith("approval required:") ? "active" : "last route";
 			return `${r.agent} · ${state} · omni-${r.profile} · ${label}: ${r.native}${next ? ` · selected: ${next} (next turn)` : ""} · work ${r.work} · history://${r.agent}?detail=full`;
 		});
 		for (const [id, role] of known) if ((!named || named === id.toLowerCase()) && !seen.has(id)) {

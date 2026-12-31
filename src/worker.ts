@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import type { Context, SimpleStreamOptions, Tool } from "@oh-my-pi/pi-ai";
 import { localHost, dashboard, inGuest, snapshot, trustedWorkspace, type Route } from "./api";
-import { assignment, permittedTools, sessionKind, type Assignment } from "./assignment";
+import { assignment, continuation, permittedTools, sessionKind, type Assignment } from "./assignment";
 import { bridge, type Endpoint, type Result } from "./bridge";
 import { archiveSummary, launch, prepare, assertOwner, stopIdle } from "./native";
 import { planRoute, routeFor, type Profile } from "./models";
@@ -13,7 +13,7 @@ import { observeClaude, requireClaudePin } from "./quota";
 import { Media } from "./media";
 import { beginJob, finishJob, interruptJob, type Batch, type Job } from "./jobs";
 import { checkContainer, connectGuest, stopContainer } from "./container";
-import type { Transcripts } from "./transcript";
+import { followUp, type Transcripts } from "./transcript";
 
 export type Report = (event: string, detail: string) => void;
 interface Scope {
@@ -149,14 +149,17 @@ export class Worker {
 		const claude = harness === "claude-native";
 		const restricted = readOnly || !claude && this.scope.readOnlyAgent === true;
 		if (claude) await checkContainer(startup);
-		const { job, fresh, path, feedback } = await beginJob(this.workspace, this.store.path, harness, {
-			previous: previous?.work?.id, pending: !!pending, agent: this.scope.agent, batch: this.#batch, readOnly,
+		const { job, fresh, path, feedback, resume } = await beginJob(this.workspace, this.store.path, harness, {
+			previous: previous?.work?.id, binding: previous?.binding.id, pending: !!pending, agent: this.scope.agent, batch: this.#batch, readOnly,
 		});
 		this.#batch = undefined;
 		this.report("worktree", `${job.id} · ${claude ? "Apple Container" : "macOS"} · ${job.repo.branch}@${job.repo.base.slice(0, 10)}`);
 		try {
+			// The one-shot permit was consumed even if preparing the CLI fails.
+			if (resume) this.#record(active, () => this.scope.transcripts?.resumable(job.id, false));
 			if (claude) active.media = new Media(join(job.dir, "attachments"));
-			const task = active.assignment = fresh ? assignment({ ...context, tools: active.tools }, true, kind) : request;
+			const task = active.assignment = resume ? continuation(context, active.tools, resume.key, previous?.cancelled?.key) :
+				fresh ? assignment({ ...context, tools: active.tools }, true, kind) : request;
 			if (feedback) {
 				// Only a fresh instruction from OMP can reopen a failed candidate.
 				// Keep diagnostic output out of terminal input and the replay key.
@@ -166,10 +169,11 @@ export class Worker {
 			task.brief = active.media.relay(task.brief);
 			const { url } = this.#connect(active, fresh ? undefined : previous!.binding.url);
 			const execute = async (workspace: string) => {
-				if (this.scope.rea && !restricted) {
-					const location = `REA only: rea__ tools require absolute paths. Resolve inputs inside your private checkout ${JSON.stringify(workspace)}, never the original project. Other REA operations: use the local rea CLI (--provider ghidra for native analysis).`;
+				if (kind !== "compact") {
+					let location = `Resolve file paths inside your private checkout ${JSON.stringify(workspace)}, never the parent checkout.`;
+					if (this.scope.rea && !restricted) location += " rea__ tools require absolute paths. Other REA operations: use the local rea CLI (--provider ghidra for native analysis).";
 					task.brief.content.push({ type: "text", text: location });
-					task.prompt += `\n${location}`;
+					if (claude) task.prompt += `\n${location}`;
 				}
 				const host = await localHost(startup);
 				const route = plan ? await routeFor(plan, host, startup) : previous!.binding.route;
@@ -183,7 +187,7 @@ export class Worker {
 					record = previous!;
 					if (record.binding.host !== host || record.binding.workspace !== workspace) throw new Error("The original private Omnigent host or checkout changed");
 					if (pending) assertOwner(record.binding, await snapshot(record.binding.id, startup), record.last?.external);
-					else record.binding = await prepare(record.binding, route, startup, record.last?.external, restricted);
+					else record.binding = await prepare(record.binding, route, startup, resume?.external ?? record.last?.external, restricted);
 				}
 				this.journal = record;
 				this.store.save(record);
@@ -233,13 +237,14 @@ export class Worker {
 			return result;
 		} catch (error) {
 			const unresolved = this.journal?.pending ? unconfirmed(this.journal) : undefined;
-			const status = signal.aborted ? "interrupted" : job.stage === "running" ? "failed" : job.stage;
-			this.#record(active, () => active.record?.finish(unresolved ? "unconfirmed" : status));
 			const reason = error instanceof Error ? error.message : "Omnigent worker failed";
 			const message = unresolved ? `${reason} ${unresolved}` : reason;
 			interruptJob(job, unresolved ? new Error(message) : error);
-			this.report("retained", `${job.id} · /omni status`);
-			throw new Error(`${message} · Work ${job.id} retained${unresolved ? "" : "; see /omni status"}`, { cause: error });
+			const status = unresolved ? "unconfirmed" : job.stage;
+			this.#record(active, () => active.record?.finish(status));
+			const advice = this.scope.agent && !unresolved && followUp({ agent: this.scope.agent, work: job.id, status });
+			this.report("retained", `${job.id} · ${status} · /omni status`);
+			throw new Error(`${message} · Work ${job.id} retained${advice ? `. ${advice}` : "; see /omni status"}`, { cause: error });
 		} finally {
 			this.#endpoint?.close();
 			this.#endpoint = undefined;
@@ -263,17 +268,19 @@ export class Worker {
 			cancel: agy ? cancelSignal => cancelAgy(id, route.model, transcript, cancelSignal, record.last?.external) : undefined,
 			onItem: item => { if (active.record) this.#record(active, () => active.record?.item(item)); },
 			onActivity: label => this.report("activity", label),
-			onApproval: waiting => {
+			onApproval: (waiting, summary) => {
 				const link = dashboard(id);
-				this.#record(active, () => active.record?.approval(waiting, link));
-				if (waiting) this.report("approval", link);
+				this.#record(active, () => active.record?.approval(waiting, link, summary));
+				this.report(waiting ? "approval" : "approval-cleared", summary ? `${summary} · ${link}` : link);
 			},
-			onCancelled: () => {
+			onCancelled: external => {
+				record.cancelled = { key: task.key, external: external ?? record.last?.external };
 				delete record.pending;
 				this.store.save(record);
 				this.report("cancelled", dashboard(id));
 			},
 			onSent: (cursor, inputId) => {
+				delete record.cancelled;
 				record.pending = { key: task.key, cursor, inputId };
 				this.store.save(record);
 			},

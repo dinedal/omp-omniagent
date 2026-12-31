@@ -21,13 +21,16 @@ import { manageImage } from "./src/images";
 import manifest from "./package.json" with { type: "json" };
 import { control, type Batch } from "./src/jobs";
 import { skillReader } from "./src/skills";
-import { roster as taskRoster, taskWorkers, Transcripts, type Query } from "./src/transcript";
+import { inspectRetained, resumeWorker } from "./src/recovery";
+import { followUp, roster as taskRoster, taskWorkers, Transcripts, type Query } from "./src/transcript";
 
 // OMP reimports the extension for each child but registers the custom API
 // process-wide, last registration wins. Route back to the issuing session's
 // lifetime, not the factory that happened to register the latest callback.
 interface Owner {
 	workers: Map<string, Worker>;
+	reviews: Map<string, string>;
+	notifyReview(content: string): void;
 	report: (session: string, ...args: Parameters<Report>) => void;
 	ui?: ExtensionContext["ui"];
 	file?: string;
@@ -50,7 +53,13 @@ export default async function omnigent(pi: ExtensionAPI) {
 	let roster = await discover();
 	const workers = new Map<string, Worker>();
 	const trace = process.env.OMP_OMNIGENT_TRACE;
-	const owner: Owner = { workers, report, children: new Map() };
+	const owner: Owner = {
+		workers, report, children: new Map(), reviews: new Map(),
+		// An aside ends an interruptible wait without interrupting unrelated tools.
+		notifyReview(content) {
+			pi.sendMessage({ customType: "omni-approval", content, display: true }, { deliverAs: "aside" });
+		},
+	};
 	const groups = new Map<string, Batch>();
 	const spawnLevels = new Map<string, Map<number, string>>();
 	function childFor(id: string) {
@@ -72,6 +81,17 @@ export default async function omnigent(pi: ExtensionAPI) {
 		const ui = owner.parent?.ui ?? owner.ui;
 		// Only routing, activity labels and dashboard IDs, never prompts, arguments or MCP capabilities.
 		if (trace) appendFileSync(trace, JSON.stringify({ time: Date.now(), session, event, detail }) + "\n", { mode: 0o600 });
+		if (owner.parent && owner.agent) {
+			const { parent, agent } = owner;
+			if (event === "approval") {
+				const message = `${agent} blocked on native approval: ${detail}. Ask the user to review it. Do not resend the task.`;
+				parent.reviews.set(agent, message);
+				try { parent.notifyReview(message); }
+				catch { /* Keep the UI and wait result available during parent teardown. */ }
+			} else if (event === "approval-cleared" || event === "completed" || event === "retained") {
+				parent.reviews.delete(agent);
+			}
+		}
 		if (event === "session" || event === "approval" || event === "interruption-unconfirmed") {
 			const label = event === "session" ? "Omnigent" : event === "approval" ? "Review native approval" : "Could not confirm interruption; inspect";
 			const message = `${label}${owner.agent ? ` (${owner.agent})` : ""}: ${detail}`;
@@ -90,7 +110,9 @@ export default async function omnigent(pi: ExtensionAPI) {
 
 	function bind(_: unknown, ctx: ExtensionContext) {
 		owner.ui = ctx.hasUI ? ctx.ui : undefined;
-		owner.file = ctx.sessionManager.getSessionFile();
+		const file = ctx.sessionManager.getSessionFile();
+		if (owner.file !== file) owner.reviews.clear();
+		owner.file = file;
 		owner.skill = skillReader(ctx.skills);
 		owner.rea = ctx.skills.some(skill => !skill.hide && skill.name === "reverse-engineer-anything");
 		if (ctx.agent.kind === "sub") {
@@ -181,13 +203,60 @@ export default async function omnigent(pi: ExtensionAPI) {
 		if (ctx.agent.kind === "main" && Date.now() >= roster.until) await refresh(ctx, false);
 	});
 
+	function guidance(id: string) {
+		const blocked = owner.reviews.get(id);
+		if (blocked) return blocked;
+		const run = owner.transcripts?.latest(id);
+		if (run && run.agent === id) return followUp(run);
+	}
+	function reviews() {
+		return `Waiting for user review:\n${[...owner.reviews.values()].join("\n")}`;
+	}
+	// OMP's generic idle/resume hint describes its own IRC ref, not whether
+	// the retained native checkout can accept a new assignment.
+	function correctHint(text: string) {
+		if (!text.includes("message it via `write agent://")) return text;
+		return text.replace(/^([\w-]+) (?:is now idle|was stopped but is still resumable) — message it via `write agent:\/\/\1` to (?:follow up|resume); transcript (?:at history:\/\/\1|unavailable)$/gm,
+			(line, id) => guidance(id) ?? line)
+			.replace(/the agent is still live with its full context; message it via `write agent:\/\/([\w-]+)` to resume instead of redoing the work\./g,
+				(line, id) => guidance(id) ?? line);
+	}
+	pi.on("context", event => {
+		if (!owner.transcripts) return;
+		let changed = false;
+		for (const m of event.messages) {
+			if (m.role !== "custom" || m.customType !== "async-result") continue;
+			if (typeof m.content === "string") {
+				const next = correctHint(m.content);
+				if (next !== m.content) { m.content = next; changed = true; }
+			} else for (const block of m.content) {
+				if (block.type !== "text") continue;
+				const next = correctHint(block.text);
+				if (next !== block.text) { block.text = next; changed = true; }
+			}
+		}
+		if (changed) return { messages: event.messages };
+	});
+
 	// OMP reserves an agent ID per spawn. Only siblings explicitly routed through
 	// this provider share a verification gate; unrelated task tools are unchanged.
 	pi.on("tool_call", (event, ctx) => {
 		const input = event.input as Record<string, unknown>;
+		if (event.toolName === "wait" && owner.reviews.size) {
+			const jobs = ctx.getAsyncJobSnapshot()?.running;
+			if (jobs?.length && jobs.every(j => j.type === "task" && owner.reviews.has(j.agentId ?? j.id))) {
+				return { block: true, reason: reviews() };
+			}
+		}
 		// Keep native write as the sole authority for targeting, ownership,
 		// permissions, policy, effort ceilings and the selection receipt.
 		if (event.toolName === "write" && typeof input.content === "string") {
+			const direct = /^agent:\/\/([^/?#]+)(?:\?progress)?$/.exec(String(input.path));
+			if (direct) {
+				const reason = guidance(direct[1]);
+				if (reason) return { block: true, reason: `Not delivered. ${reason}` };
+				return;
+			}
 			const target = /^agent:\/\/([^/?#]+)\/(model|effort)$/.exec(String(input.path));
 			if (!target) return;
 			const worker = childFor(target[1]);
@@ -261,6 +330,11 @@ export default async function omnigent(pi: ExtensionAPI) {
 		for (const worker of workers.values()) worker.steps?.remember(message);
 	});
 	pi.on("tool_result", async event => {
+		if (event.toolName === "wait" && owner.transcripts) {
+			const content = event.content.map(block => block.type === "text" ? { ...block, text: correctHint(block.text) } : block);
+			if (owner.reviews.size && !event.isError) content.push({ type: "text", text: `\n${reviews()}` });
+			return { content };
+		}
 		if (event.toolName === "task") {
 			if (event.isError) {
 				spawnLevels.delete(event.toolCallId);
@@ -275,8 +349,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 		if (event.toolName === "write") {
 			const control = /^agent:\/\/([^/?#]+)\/(?:model|effort)$/.exec(String(event.input.path));
 			if (!control || !selected(control[1])) return;
-			const text = event.isError ? workerHelp(control[1]) :
-				`Next native turn only; no prompt sent or running turn interrupted. When idle, write follow-up to agent://${control[1]}. Check omni_transcript({agent:"${control[1]}"}) for the native report.`;
+			const text = guidance(control[1]) ?? (event.isError ? workerHelp(control[1]) :
+				`Next native turn only; no prompt sent or running turn interrupted. When idle, write follow-up to agent://${control[1]}. Check omni_transcript({agent:"${control[1]}"}) for the native report.`);
 			return { content: [...event.content, { type: "text" as const, text: `\n${text}` }] };
 		}
 		if (event.toolName !== "yield" || event.isError) return;
@@ -302,6 +376,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 		stopGC?.();
 		stopGC = undefined;
 		owner.ui = undefined;
+		owner.reviews.clear();
+		if (owner.agent) owner.parent?.reviews.delete(owner.agent);
 		for (const [id, site] of owners) if (site === owner) owners.delete(id);
 		await Promise.allSettled([...workers.values()].map(worker => worker.stop()));
 		owner.transcripts?.close();
@@ -325,25 +401,48 @@ export default async function omnigent(pi: ExtensionAPI) {
 	pi.on("session_clear", (_, ctx) => detach(ctx));
 	pi.on("session_branch", (event, ctx) => event.reason === "branch" ? detach(ctx) : undefined);
 	pi.on("session_tree", (_, ctx) => detach(ctx));
-	function transcript(ctx: ExtensionContext, query: Query) {
+	function workerHistory(ctx: ExtensionContext) {
 		trustedWorkspace();
-		if (ctx.agent.kind !== "main" || !owner.transcripts) throw new Error("Only the OMP orchestrator can inspect its native workers");
-		const history = owner.transcripts.view(query, taskRoster(ctx), selected);
-		return query.agent ? history : `${history}\n${roster.catalog.help(spawnCeiling(ctx))}`;
+		if (ctx.agent.kind !== "main" || !owner.transcripts) throw new Error("Only the OMP orchestrator can manage its native workers");
+		return owner.transcripts;
+	}
+	async function transcript(ctx: ExtensionContext, query: Query & { nativeOffset?: number }) {
+		const book = workerHistory(ctx);
+		if (query.nativeOffset !== undefined && (!query.agent || query.before !== undefined ||
+			!Number.isSafeInteger(query.nativeOffset) || query.nativeOffset < 0)) throw new Error("Use a worker name and a nonnegative nativeOffset without before");
+		const history = book.view(query, taskRoster(ctx), selected);
+		if (!query.agent) return `${history}\n${roster.catalog.help(spawnCeiling(ctx))}`;
+		const run = book.latest(query.agent);
+		if (!run) return history;
+		const info = await inspectRetained(realpathSync(ctx.cwd), book, query.agent, query.nativeOffset)
+			.catch(() => "Native state unavailable; not confirmed idle. Inspect /omni status. Do not resend.");
+		if (query.nativeOffset !== undefined) return info || "No retained AGY response for this worker.";
+		return [history, info, followUp(run)].filter(Boolean).join("\n");
 	}
 
 	// Coordinator tools are not exposed by the MCP bridge to sandboxed workers.
 	const { Type } = pi.typebox;
 	pi.registerTool({
 		name: "omni_transcript", label: "Omnigent worker history", approval: "read",
-		description: `Call with {} for available omni-* workers, efforts, a launch example and running or finished jobs. ${launchHelp} Pass agent for native activity and approval status. OMP task/IRC: history://Name?detail=full. Change a child via write agent://Name/model or agent://Name/effort.`,
+		description: `Call with {} for available omni-* workers, efforts, a launch example and running or finished jobs. ${launchHelp} Pass agent for native activity, approvals and interruption recovery. Read a recovered AGY final answer with nativeOffset:0. OMP task/IRC: history://Name?detail=full. Change a child via write agent://Name/model or agent://Name/effort.`,
 		parameters: Type.Object({
 			agent: Type.Optional(Type.String({ description: "Task name (Writer, not omni-claude), or a 16-character work ID for one run" })),
 			before: Type.Optional(Type.Integer({ minimum: 1, description: "Earlier than the returned event cursor" })),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 80, description: "Recent event count (default 24)" })),
+			nativeOffset: Type.Optional(Type.Integer({ minimum: 0, description: "Page an available native AGY answer after interruption. Start at 0; follow Next." })),
 		}),
 		async execute(_id, args, _signal, _update, ctx) {
-			return { content: [{ type: "text", text: transcript(ctx, args) }], details: {} };
+			return { content: [{ type: "text", text: await transcript(ctx, args) }], details: {} };
+		},
+	});
+	pi.registerTool({
+		name: "omni_resume", label: "Prepare an interrupted Omni worker", approval: "exec",
+		description: "After inspecting omni_transcript, allow one new follow-up on the same interrupted worker and checkout. Does not send or replay any message, start a new worker or merge. Never use for unconfirmed dispatch.",
+		parameters: Type.Object({ agent: Type.String({ description: "Worker name or 16-character work ID from this OMP session" }) }),
+		async execute(_id, args, signal, _update, ctx) {
+			const timeout = AbortSignal.timeout(12_000);
+			const text = await resumeWorker(realpathSync(ctx.cwd), workerHistory(ctx), args.agent, signal ? AbortSignal.any([signal, timeout]) : timeout);
+			return { content: [{ type: "text", text }], details: {} };
 		},
 	});
 	pi.registerTool({
@@ -360,9 +459,9 @@ export default async function omnigent(pi: ExtensionAPI) {
 		},
 	});
 	pi.registerCommand("omni", {
-		description: "Omnigent fleet: setup, models, refresh, status, transcript, diff, merge, discard, cleanup, gc, image, scope, verify, policy, usage, doctor, detach",
+		description: "Omnigent fleet: setup, models, refresh, status, transcript, resume, diff, merge, discard, cleanup, gc, image, scope, verify, policy, usage, doctor, detach",
 		getArgumentCompletions(prefix) {
-			const actions = ["status", "transcript", "models", "refresh", "setup", "diff ", "merge ", "discard ", "cleanup", "gc --dry-run", "gc", "scope ", "verify ", "policy verified",
+			const actions = ["status", "transcript", "resume ", "models", "refresh", "setup", "diff ", "merge ", "discard ", "cleanup", "gc --dry-run", "gc", "scope ", "verify ", "policy verified",
 				"policy manual", "policy never", "image status", "image build", "image reset", "usage", "doctor", "detach", "help", ...roster.catalog.models.map(m => m.id)];
 			return actions.filter(name => name.startsWith(prefix)).map(value => ({ value, label: value }));
 		},
@@ -378,6 +477,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 					"Private Git checkouts. AGY runs on macOS in auto mode; declared read-only agents and side sessions use plan. Claude runs only in Apple Container. Review remaining approvals in the dashboard.",
 					"/omni status: work IDs and live sessions. /omni scope <dir>: narrow the writable path (. resets).",
 					"/omni transcript [Name|work ID] [before]: running and past native activity. Agent tool: omni_transcript({agent:\"Name\"}).",
+					"/omni transcript Name native [offset]: read a recovered AGY answer. Approval requests wake the parent; review in the linked terminal.",
+					"/omni resume Name|work ID: allow one new follow-up after a confirmed interruption. No replay, restart or merge.",
 					"Read history://Name?detail=full for the OMP task and IRC, agent://Name for the published result.",
 					"/omni policy verified|manual|never: automatic after checks (default), explicit merge, or hold.",
 					"/omni verify <command>|auto: checks run in a disposable checkout. /omni diff <id>: inspect patch.",
@@ -421,9 +522,16 @@ export default async function omnigent(pi: ExtensionAPI) {
 				return;
 			}
 			if (/^transcript(\s|$)/.test(action)) {
-				const [, agent, before, extra] = action.split(/\s+/);
-				if (extra) throw new Error("Usage: /omni transcript [Name|work ID] [before]");
-				ctx.ui.notify(transcript(ctx, { agent, before: before ? Number(before) : undefined }));
+				const [, agent, before, offset, extra] = action.split(/\s+/);
+				if (extra || offset && before !== "native") throw new Error("Usage: /omni transcript [Name|work ID] [before|native [offset]]");
+				ctx.ui.notify(await transcript(ctx, before === "native" ? { agent, nativeOffset: Number(offset ?? 0) } :
+					{ agent, before: before ? Number(before) : undefined }));
+				return;
+			}
+			if (/^resume(\s|$)/.test(action)) {
+				const [, target, extra] = action.split(/\s+/);
+				if (!target || extra) throw new Error("Usage: /omni resume <Name|work ID>");
+				ctx.ui.notify(await resumeWorker(realpathSync(ctx.cwd), workerHistory(ctx), target, AbortSignal.timeout(12_000)));
 				return;
 			}
 			if (/^image(\s|$)/.test(action)) {

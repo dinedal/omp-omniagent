@@ -1,6 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { HttpError, request } from "./api";
+import { approvalSummary } from "./approvals";
 import type { NativeItem } from "./transcript";
 
 interface TurnArgs {
@@ -11,8 +13,8 @@ interface TurnArgs {
 	cancel?: (signal: AbortSignal) => Promise<void>;
 	onActivity?: (label: string) => void;
 	onItem?: (item: NativeItem) => void;
-	onApproval?: (waiting: boolean) => void;
-	onCancelled?: () => void;
+	onApproval?: (waiting: boolean, summary?: string) => void;
+	onCancelled?: (external?: string) => void;
 	yielded?: () => boolean;
 	onSent?: (cursor: string | undefined, inputId: string | undefined) => void;
 	resume?: { cursor?: string; inputId?: string };
@@ -50,10 +52,10 @@ interface StreamEvent {
 	data?: { cleared_pending_id?: string; item_id?: string };
 }
 
-function usageDelta(before: State | undefined, after: State): Usage | undefined {
+function usageDelta(before: State, after: State): Usage | undefined {
 	let input = 0, output = 0, cacheRead = 0, cacheWrite = 0, total = 0, totalTokens = 0;
 	for (const [model, counters] of Object.entries(after.usage_by_model ?? {})) {
-		const previous = before?.usage_by_model?.[model];
+		const previous = before.usage_by_model?.[model];
 		const delta = (key: string) => Math.max(0, (counters[key] ?? 0) - (previous?.[key] ?? 0));
 		input += delta("input_tokens");
 		output += delta("output_tokens");
@@ -65,8 +67,8 @@ function usageDelta(before: State | undefined, after: State): Usage | undefined 
 			? delta("input_tokens") + delta("output_tokens") + delta("cache_read_input_tokens") + delta("cache_creation_input_tokens")
 			: delta("total_tokens");
 	}
-	if (after.total_cost_usd != null && (!before || before.total_cost_usd != null)) {
-		total = Math.max(0, after.total_cost_usd - (before?.total_cost_usd ?? 0));
+	if (after.total_cost_usd != null && before.total_cost_usd != null) {
+		total = Math.max(0, after.total_cost_usd - before.total_cost_usd);
 	}
 	if (!totalTokens && !total) return;
 	return { input, output, cacheRead, cacheWrite, totalTokens, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total } };
@@ -76,21 +78,40 @@ function post(body: object): RequestInit {
 	return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
-async function state(base: string, signal: AbortSignal): Promise<State> {
-	return await (await request(`${base}?include_items=false`, signal)).json() as State;
+// A fetch can resolve at headers and leave a body reader pending after abort.
+async function within<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+	signal.throwIfAborted();
+	const aborted = Promise.withResolvers<never>();
+	const abort = () => aborted.reject(signal.reason);
+	signal.addEventListener("abort", abort);
+	try {
+		return await Promise.race([run(), aborted.promise]);
+	} finally {
+		signal.removeEventListener("abort", abort);
+	}
+}
+
+function json<T>(path: string, signal: AbortSignal, init?: RequestInit, timeout = 15_000): Promise<T> {
+	const read = AbortSignal.any([signal, AbortSignal.timeout(timeout)]);
+	return within(read, async () => await (await request(path, read, init)).json() as T);
 }
 
 function idle(s: State) {
 	return s.status === "idle" && !s.active_response_id && !s.pending_inputs?.length && !s.pending_elicitations?.length && !s.blocked_on;
 }
 
-async function interrupt(id: string, cancel?: TurnArgs["cancel"]): Promise<void> {
-	const base = `/sessions/${encodeURIComponent(id)}`;
+async function interrupt(base: string, statusPath: string, cancel?: TurnArgs["cancel"]): Promise<string | undefined> {
 	const signal = AbortSignal.timeout(8_000);
 	try {
-		if (cancel) await cancel(signal);
-		else await (await request(`${base}/events`, signal, post({ type: "interrupt" }))).body?.cancel();
-		while (!idle(await state(base, signal))) await delay(250, undefined, { signal });
+		return await within(signal, async () => {
+			if (cancel) await cancel(signal);
+			else await (await request(`${base}/events`, signal, post({ type: "interrupt" }))).body?.cancel();
+			for (;;) {
+				const confirmed = await json<State>(statusPath, signal);
+				if (idle(confirmed)) return confirmed.external_session_id;
+				await delay(250, undefined, { signal });
+			}
+		});
 	} catch (cause) {
 		throw new Error("Could not confirm Omnigent interruption. Check the native terminal in the dashboard.", { cause });
 	}
@@ -99,12 +120,19 @@ async function interrupt(id: string, cancel?: TurnArgs["cancel"]): Promise<void>
 // Stream events are wake-ups, never authoritative output. Reconcile on EOF too.
 async function* events(base: string, signal: AbortSignal): AsyncGenerator<StreamEvent> {
 	const connection = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
+	let reader: ReadableStreamDefaultReader<string> | undefined;
+	// Bun can leave a pending transformed read open after pipeThrough aborts.
+	const cancel = () => { void reader?.cancel().catch(() => {}); };
 	try {
-		const { body } = await request(`${base}/stream`, connection);
+		const { body } = await within(connection, () => request(`${base}/stream`, connection));
 		if (!body) throw new Error("Missing Omnigent stream");
+		reader = body.pipeThrough(new TextDecoderStream()).getReader();
+		connection.addEventListener("abort", cancel);
 		let buffer = "";
-		for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
-			buffer += chunk;
+		while (!connection.aborted) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			buffer += value;
 			let boundary: RegExpExecArray | null;
 			while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
 				const frame = buffer.slice(0, boundary.index);
@@ -118,21 +146,25 @@ async function* events(base: string, signal: AbortSignal): AsyncGenerator<Stream
 		signal.throwIfAborted();
 		if (error instanceof HttpError && error.status < 500) throw error;
 		if (error instanceof SyntaxError) throw new Error("Malformed Omnigent event stream");
+	} finally {
+		connection.removeEventListener("abort", cancel);
+		cancel();
 	}
 }
 
 export async function turn(args: TurnArgs): Promise<{ text: string; responseId?: string; model?: string; external?: string; usage?: Usage }> {
-	const { id, prompt, resume, onActivity, onApproval, onSent } = args;
+	const { id, prompt, resume, signal, onActivity, onApproval, onSent } = args;
 	const base = `/sessions/${encodeURIComponent(id)}`;
-	const signal = AbortSignal.any([args.signal, AbortSignal.timeout(30 * 60_000)]);
+	const statusPath = `${base}?include_items=false&include_usage=false`;
+	const items = `${base}/items?`;
 	let sent = !!resume;
 	let cursor = resume?.cursor;
 	let inputId = resume?.inputId;
 	let pendingId: string | undefined;
 	let before: State | undefined;
 	let started = false;
-	let blocked = false;
-	let blockedSince = 0;
+	let approval: { blockedOn?: string; pending: Set<unknown>; count: number } | undefined;
+	let blockedSince: number | undefined;
 	const deadline = Date.now() + 120_000;
 	let replyDeadline: number | undefined;
 	let answer: { text: string; responseId: string } | undefined;
@@ -156,29 +188,38 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 	}
 
 	async function snapshot() {
-		const s = await state(base, signal);
+		const s = await json<State>(statusPath, signal);
 		if (s.status === "failed" || s.sandbox_status?.stage === "failed" || s.inference_error) {
 			checkAuth({ message: s.inference_error });
 			throw new Error("Omnigent native session failed. Check the runner and sign-in in the dashboard.");
 		}
 		const pending = s.pending_elicitations ?? [];
 		if (pending.length || s.blocked_on) {
-			blockedSince ||= Date.now();
+			blockedSince ??= Date.now();
 			// Claude frequently opens and resolves a transient permission prompt by itself.
-			if (!blocked && (pending.length || Date.now() - blockedSince >= 1_500)) {
-				blocked = true;
-				onApproval?.(true);
+			if (onApproval && (pending.length || approval || Date.now() - blockedSince >= 1_500)) {
+				const current = { blockedOn: s.blocked_on, pending: new Set(pending), count: pending.length };
+				if (!isDeepStrictEqual(approval, current)) {
+					approval = current;
+					onApproval(true, approvalSummary(pending));
+				}
 			}
 		} else {
-			if (blocked) onApproval?.(false);
-			blocked = false;
-			blockedSince = 0;
+			if (approval) onApproval?.(false);
+			approval = undefined;
+			blockedSince = undefined;
 		}
 		return s;
 	}
 
-	async function page(query: string): Promise<Page> {
-		return await (await request(`${base}/items?${query}`, signal)).json() as Page;
+	// Usage aggregates the entire subtree. Only sample the two ends of a new turn.
+	async function accounting(s: State) {
+		if (s.usage_by_model) return s;
+		try {
+			return await json<State>(`${base}?include_items=false&include_usage=true&include_liveness=false&refresh_state=false`, signal, undefined, 5_000);
+		} catch {
+			signal.throwIfAborted();
+		}
 	}
 
 	async function reconcile() {
@@ -193,7 +234,7 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 		for (;;) {
 			// Claude's Stop hook can reach Omnigent before its last transcript
 			// batch. An assistant preamble followed by a tool is not the answer.
-			const history = await page(cursor ? `after=${encodeURIComponent(cursor)}` : "");
+			const history = await json<Page>(cursor ? `${items}after=${encodeURIComponent(cursor)}` : items, signal);
 			for (const item of history.data) {
 				if (item.status === "in_progress") {
 					replyDeadline = undefined;
@@ -232,7 +273,8 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 				replyDeadline = undefined;
 				return;
 			}
-			const usage = resume ? undefined : usageDelta(before, final);
+			const after = before && await accounting(final);
+			const usage = before && after && usageDelta(before, after);
 			return { text: answer?.text ?? "", responseId: answer?.responseId, model: final.llm_model, external: final.external_session_id, usage };
 		}
 		if (Date.now() >= replyDeadline) throw new Error(started
@@ -247,8 +289,11 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 			if (result) return result;
 		} else {
 			for (;;) {
-				before = await snapshot();
-				if (idle(before) && before.runner_online && !before.terminal_pending) break;
+				const ready = await snapshot();
+				if (idle(ready) && ready.runner_online && !ready.terminal_pending) {
+					before = await accounting(ready);
+					break;
+				}
 				if (Date.now() >= deadline) throw new Error("Omnigent did not become ready. Check the runner and pending approvals.");
 				await delay(1000, undefined, { signal });
 			}
@@ -257,8 +302,9 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 			for await (const event of events(base, signal)) {
 				if (!sent) {
 					if (event.type !== "session.heartbeat") continue;
-					cursor = (await page("order=desc&limit=1")).data[0]?.id;
+					cursor = (await json<Page>(`${items}order=desc&limit=1`, signal)).data[0]?.id;
 					signal.throwIfAborted();
+					if (Date.now() >= deadline) throw new Error("Could not subscribe to the Omnigent session stream");
 					// Journal the cursor before any write. If the connection dies between
 					// dispatch and acknowledgement we reconcile, never re-submit.
 					const dispatch = () => {
@@ -269,7 +315,7 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 					else {
 						dispatch();
 						const body = post({ type: "message", data: { role: "user", content: [{ type: "input_text", text: prompt }] } });
-						const receipt = await (await request(`${base}/events`, signal, body)).json() as { rejected?: boolean; item_id?: string; pending_id?: string };
+						const receipt = await json<{ rejected?: boolean; item_id?: string; pending_id?: string }>(`${base}/events`, signal, body);
 						if (receipt.rejected) {
 							sent = false;
 							args.onCancelled?.();
@@ -299,7 +345,7 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 				// several seconds. Don't wait a further 15s for the next heartbeat.
 				const messageSaved = event.type === "response.output_item.done" && event.item?.type === "message";
 				if (messageSaved || event.type === "session.heartbeat" || event.type === "response.completed" ||
-					event.type.startsWith("response.elicitation_") || event.blocked_on || event.type === "session.status") {
+					event.type === "response.elicitation_request" || event.type === "response.elicitation_resolved" || event.blocked_on || event.type === "session.status") {
 					if (event.status === "running") onActivity?.("Native agent working");
 					const result = await reconcile();
 					if (result) return result;
@@ -313,8 +359,8 @@ export async function turn(args: TurnArgs): Promise<{ text: string; responseId?:
 		}
 	} finally {
 		if (sent && signal.aborted) {
-			await interrupt(id, args.cancel);
-			args.onCancelled?.();
+			const external = await interrupt(base, statusPath, args.cancel);
+			args.onCancelled?.(external);
 		}
 	}
 }

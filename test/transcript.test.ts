@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Transcripts } from "../src/transcript";
+import { followUp, Transcripts } from "../src/transcript";
 
 const dirs: string[] = [];
 function temp() {
@@ -60,16 +60,40 @@ test("a brief receipt survives a missing native feed and the approval link disap
 		const task = book.start("job", "Writer", "helium", agy, "task");
 		task.brief();
 		task.brief();
-		task.approval(true, link);
-		expect(book.view({})).toContain(`approval required: ${link}`);
+		task.approval(true, link, "4 .git metadata reads");
+		expect(book.view({})).toContain(`approval required: ${link} · 4 .git metadata reads`);
+		expect(followUp(book.latest("Writer")!)).toContain("cannot approve");
 		task.approval(false, link);
+		expect(followUp(book.latest("Writer")!)).toBeUndefined();
 		expect(book.view({})).toContain("Writer · running");
 		task.finish("unconfirmed");
+		expect(followUp(book.latest("Writer")!)).toContain("Do not resend");
 		const history = book.view({ agent: "job" });
 		expect(history).toContain("Writer · unconfirmed");
 		expect(history).not.toContain(link);
 		expect(history.match(/omp__brief/g)).toHaveLength(1);
 	} finally { book.close(); }
+});
+
+test("after restart use the newest interrupted turn, not another checkout or the last successful assignment", () => {
+	const dir = temp();
+	const book = new Transcripts(dir);
+	book.start("1".repeat(16), "Writer", "helium", agy, "first").finish("completed");
+	const work = "a".repeat(16);
+	book.start(work, "Writer", "helium", agy, "second").finish("completed");
+	book.start(work, "Writer", "helium", agy, "third").finish("interrupted");
+	book.close();
+	const saved = new Transcripts(dir);
+	try {
+		const run = saved.latest("writer")!;
+		expect(run).toMatchObject({ agent: "Writer", work, key: "third", status: "interrupted" });
+		expect(followUp(run)).toContain(`omni_resume({agent:"${work}"})`);
+		expect(saved.latest("1".repeat(16))?.status).toBe("completed");
+		saved.resumable(work, true);
+		expect(followUp(saved.latest("Writer")!)).toBeUndefined();
+		saved.resumable(work, false);
+		expect(followUp(saved.latest("Writer")!)).toContain("omni_resume");
+	} finally { saved.close(); }
 });
 
 test("hidden blocks, instructions, file contents, capabilities and recognized secrets never enter the activity view", () => {

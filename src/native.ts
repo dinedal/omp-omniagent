@@ -112,16 +112,19 @@ export function assertOwner(binding: Binding, state: Snapshot, external?: string
 	if (external && external !== state.external_session_id) throw new Error("The native conversation changed; inspect the dashboard before /omni detach");
 }
 
+export function idle(state: Snapshot) {
+	return state.status === "idle" && !state.active_response_id && !state.pending_inputs?.length &&
+		!state.pending_elicitations?.length && !state.blocked_on && !state.background_work_running &&
+		!state.background_task_count && !state.terminal_pending;
+}
+
 // Compaction uses private one-shot runners, sometimes several in parallel.
 // Keep their transcripts, but don't leave a fleet of idle CLIs behind.
 export async function archiveSummary(binding: Binding, external: string) {
 	const signal = AbortSignal.timeout(4_000);
 	const state = await snapshot(binding.id, signal);
 	assertOwner(binding, state, external);
-	if (state.status !== "idle" || state.pending_inputs?.length || state.pending_elicitations?.length ||
-		state.blocked_on || state.background_work_running || state.background_task_count || state.terminal_pending) {
-		throw new Error("Summary session has unfinished work");
-	}
+	if (!idle(state)) throw new Error("Summary session has unfinished work");
 	const response = await request(`/sessions/${binding.id}`, signal, { method: "PATCH",
 		headers: { "Content-Type": "application/json" }, body: JSON.stringify({ archived: true, delete_worktree: false }) });
 	await response.body?.cancel();
@@ -138,10 +141,7 @@ async function event(id: string, type: "stop_session" | "retry_session", signal:
 export async function stopIdle(binding: Binding, signal: AbortSignal, known?: Snapshot) {
 	const state = known ?? await snapshot(binding.id, signal);
 	assertOwner(binding, state);
-	if (state.status !== "idle" || state.pending_elicitations?.length || state.pending_inputs?.length ||
-		state.blocked_on || state.background_task_count || state.background_work_running) {
-		throw new Error("Native worker has unfinished work; changes remain isolated");
-	}
+	if (!idle(state)) throw new Error("Native worker has unfinished work; changes remain isolated");
 	if (!state.runner_online) return;
 	await event(binding.id, "stop_session", signal);
 	const until = Date.now() + 12_000;
@@ -159,9 +159,7 @@ export async function prepare(binding: Binding, route: Route, signal: AbortSigna
 	if (route.harness !== binding.route.harness) throw new Error("Cross-harness switches need a fresh binding");
 	let state = await snapshot(id, signal);
 	assertOwner(binding, state, expectedExternal);
-	if (state.pending_inputs?.length || state.pending_elicitations?.length || state.blocked_on || state.status === "running" || state.status === "waiting") {
-		throw new Error("Omnigent has unfinished work. Resolve it in the dashboard first.");
-	}
+	if (!idle(state)) throw new Error("Omnigent has unfinished work. Inspect the dashboard before sending more input.");
 	// Upgrade only our own previous default. Don't replace a dashboard operator's
 	// custom flags, weaken a saved plan, or restart work awaiting reconciliation.
 	let terminal_launch_args: string[] | undefined;
@@ -178,7 +176,7 @@ export async function prepare(binding: Binding, route: Route, signal: AbortSigna
 	const changing = !!terminal_launch_args || route.model !== state.model_override || route.effort !== (state.reasoning_effort ?? undefined);
 	const external = state.external_session_id;
 	if (changing) {
-		if (state.status !== "idle" || !external || state.background_work_running || state.background_task_count) {
+		if (!external) {
 			throw new Error("Only an idle, resumable native session can change launch settings");
 		}
 		if (state.runner_online) await stopIdle(binding, signal, state);

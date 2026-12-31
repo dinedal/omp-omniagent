@@ -1,4 +1,4 @@
-import type { Context, Message, SimpleStreamOptions, UserContentBlock } from "@oh-my-pi/pi-ai";
+import type { Context, Message, SimpleStreamOptions, Tool, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { identity } from "./store";
 import { coordination, type Result } from "./bridge";
 
@@ -50,6 +50,16 @@ export interface Assignment {
 	guidance: string;
 }
 
+// On an IRC wake OMP can retain the failed user turn without an assistant
+// boundary. Never concatenate that interrupted assignment with a new one.
+export function continuation(context: Context, tools: Tool[], key: string, cancelled?: string) {
+	const latest = context.messages.findLast(m => m.role === "user" && !m.synthetic);
+	if (!latest) throw new Error("A fresh follow-up message is required");
+	const next = assignment({ ...context, tools, messages: [latest] }, false);
+	if (next.key === key || next.key === cancelled) throw new Error("Refusing to replay an interrupted assignment. Send a new follow-up.");
+	return next;
+}
+
 // Host-only commands, URL resolvers and filesystem paths aren't worker capabilities.
 function runtime(block: string) {
 	const start = block.indexOf("⁂ Runtime\n");
@@ -70,9 +80,12 @@ export function assignment(context: Context, fresh: boolean, kind: ReturnType<ty
 	}).join("\n\n");
 	const key = identity(...current.map(m => String(m.timestamp)), task, ...attachments.map(b => "data" in b ? b.data ?? "" : ""));
 	const system = context.systemPrompt ?? [];
-	const role = system.findLast(block => block.startsWith("⁂ Role"));
+	const roleBlock = system.findLast(block => block.startsWith("⁂ Role"));
+	// OMP's stock subagent prompt describes its own file tools. Forwarding
+	// that path can send a native reader or editor back to the parent checkout.
+	const role = roleBlock?.replace(/^# Working (?:Directory\nFile tools resolve relative paths against `[^\n]*`, inherited from the agent that spawned you; [^\n]*\nAssignment names another directory, checkout, worktree, or workspace\? [^\n]*|Tree\nYou are working in an isolated working tree at `[^\n]*` for this sub-task\.\nYou NEVER modify files outside this tree or in the original repository\.)$/m, "");
 	const prior = fresh && last >= 0 ? handoff(context, last) : "";
-	const policies = system.filter(block => block !== role).map(runtime);
+	const policies = system.filter(block => block !== roleBlock).map(runtime);
 	const guidance = identity(...policies);
 	const instructions = [fresh || guidance !== previousGuidance ? policies.join("\n") : "", role ?? "", prior].filter(Boolean).join("\n\n");
 	const names = context.tools?.map(t => t.name) ?? [];
