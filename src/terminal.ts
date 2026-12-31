@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { api, request, snapshot } from "./api.ts";
 
 const terminal = "terminal_antigravity_main";
-const editHint = "Accept-edits mode: file edits auto-approved (shift+tab to cycle)";
+const autoHint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
 const planHint = "Plan mode: research & plan only (shift+tab to cycle)";
 const sending = new Set<string>();
 const encoder = new TextEncoder();
@@ -65,11 +65,11 @@ export function matchesComposer(seed: string, model: string, pasted?: string, ca
 	const footer = rows.pop()?.trim();
 	const rule = rows.pop()?.trim();
 	if (!footer || !rule || !/^─{8,}$/.test(rule)) return false;
-	const status = /^(?:(\? for shortcuts|esc to cancel)\s+)?(accept-edits|plan) · Gemini ([\w. -]+) · (low|medium|high|xhigh|max)$/.exec(footer);
+	const status = /^(?:(\? for shortcuts|esc to cancel)\s+)?(auto|plan) · Gemini ([\w. -]+) · (low|medium|high|xhigh|max)$/.exec(footer);
 	if (!status || (status[1] === "esc to cancel") !== cancelling) return false;
 	const family = status[3].toLowerCase().replaceAll(" ", "-");
 	if (!model?.startsWith("gemini-") || model.replace(/^gemini-(?:\d+-)?/, "") !== `${family}-${status[4]}`) return false;
-	if (!cancelling && status[2] !== (readOnly ? "plan" : "accept-edits")) return false;
+	if (!cancelling && status[2] !== (readOnly ? "plan" : "auto")) return false;
 	const top = rows.findLastIndex(row => row.trim() === rule);
 	if (top < 0) return false;
 	const prompt = rows[top + 1];
@@ -80,7 +80,7 @@ export function matchesComposer(seed: string, model: string, pasted?: string, ca
 		// empty composer is a full-width padded row, still in shortcuts mode.
 		const blank = prompt.length === rule.length && /^> +$/.test(prompt);
 		if (cancelling) return blank;
-		return prompt.trimEnd() === `> ${readOnly ? planHint : editHint}` || status[1] === "? for shortcuts" && blank;
+		return prompt.trimEnd() === `> ${readOnly ? planHint : autoHint}` || status[1] === "? for shortcuts" && blank;
 	}
 	const draft = rows.slice(top + 1).join("\n").slice(2).trimEnd();
 	// A folded paste cannot prove its contents. Never press Enter on one.

@@ -44,6 +44,21 @@ test("a busy, archived, mismatched or non-resumable native conversation must nev
 	} finally { fetcher.mockRestore(); }
 });
 
+test("AGY resume cannot replace a saved plan or an operator's custom launch flags with auto", async () => {
+	const agy = { ...binding, route: { harness: "antigravity-native", model: "gemini-helium-low" } } as const;
+	const fetcher = spyOn(globalThis, "fetch");
+	try {
+		for (const args of [["--settings", '{"trustedWorkspaces":["/work"]}', "--mode", "plan"],
+			["--settings", '{"trustedWorkspaces":["/work"]}', "--mode", "accept-edits", "--sandbox"]]) {
+			fetcher.mockClear();
+			fetcher.mockResolvedValueOnce(Response.json({ ...state, harness: agy.route.harness, model_override: agy.route.model,
+				reasoning_effort: null, terminal_launch_args: args }));
+			await expect(prepareNative(agy, agy.route, AbortSignal.timeout(1000))).rejects.toThrow("saved AGY launch settings");
+			expect(fetcher).toHaveBeenCalledTimes(1);
+		}
+	} finally { fetcher.mockRestore(); }
+});
+
 test("summary cleanup leaves changed or busy runners alone, and never deletes a worktree", async () => {
 	const fetcher = spyOn(globalThis, "fetch");
 	try {

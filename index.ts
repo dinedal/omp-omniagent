@@ -31,6 +31,7 @@ interface Owner {
 	transcripts?: Transcripts;
 	parent?: Owner;
 	agent?: string;
+	readOnlyAgent?: boolean;
 	selected?(): string | undefined;
 	batch?: Batch;
 	children: Map<string, Batch>;
@@ -80,6 +81,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 		owner.rea = ctx.skills.some(skill => !skill.hide && skill.name === "reverse-engineer-anything");
 		if (ctx.agent.kind === "sub") {
 			owner.agent = ctx.agent.id;
+			// Honor OMP's declared role restriction, never infer permissions from task prose.
+			owner.readOnlyAgent = ctx.sessionManager.getBranch().find(e => e.type === "session_init")?.readOnly;
 			owner.selected = () => {
 				const model = ctx.models.current();
 				if (model?.provider !== "omnigent") return;
@@ -128,7 +131,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 					const group = host.parent ?? host;
 					worker = new Worker(workspace, session, (event, detail) => host.report(session, event, detail), {
 						agent: host.agent, batch: kind === "main" ? host.batch : undefined, skill: host.skill,
-						transcripts: group.transcripts, rea: host.rea,
+						transcripts: group.transcripts, rea: host.rea, readOnlyAgent: host.readOnlyAgent,
 						peer: id => [...owners.values()].some(site => site !== host && site.parent === group && site.agent === id),
 					});
 					host.workers.set(key, worker);
@@ -351,7 +354,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 					launchHelp,
 					"/omni <name>[:effort] changes THIS session instead. Use omni_transcript({}) for a task example.",
 					"When available, omni-auto uses Neon then Opus 5.6 on confirmed Gemini exhaustion. No retry of submitted work.",
-					"Both use private Git checkouts. agy runs on macOS; Claude only in Apple Container. Approvals stay in the live dashboard.",
+					"Private Git checkouts. AGY runs on macOS in auto mode; declared read-only agents and side sessions use plan. Claude runs only in Apple Container. Review remaining approvals in the dashboard.",
 					"/omni status: work IDs and live sessions. /omni scope <dir>: narrow the writable path (. resets).",
 					"/omni transcript [Name|work ID] [before]: running and past native activity. Agent tool: omni_transcript({agent:\"Name\"}).",
 					"Read history://Name?detail=full for the OMP task and IRC, agent://Name for the published result.",

@@ -1,9 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
 import { cancelAgy, matchesComposer, sendAgy } from "../src/terminal.ts";
 
-const hint = "Accept-edits mode: file edits auto-approved (shift+tab to cycle)";
+const hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
 const rule = "─".repeat(110);
-const idle = `? for shortcuts${" ".repeat(60)}accept-edits · Gemini Helium · low`;
+const idle = `? for shortcuts${" ".repeat(60)}auto · Gemini Helium · low`;
 const helium = "gemini-helium-low";
 function seed(text: string, column = 3, footer = idle) {
 	return `\x1b[H\x1b[2J${rule}\r\n> \x1b[38;5;245m${text}\x1b[0m\r\n${rule}\r\n${footer}\x1b[2;${column}H\x1b[?25h\x1b[?2004h`;
@@ -53,19 +53,23 @@ test("future Gemini models still require the exact family, effort and native ove
 
 test("read-only and editing assignments require the exact matching agy mode, footer and hint", () => {
 	const plan = "Plan mode: research & plan only (shift+tab to cycle)";
-	const footer = idle.replace("accept-edits", "plan");
+	const footer = idle.replace("auto", "plan");
 	expect(matchesComposer(seed(plan, 3, footer), helium, undefined, false, true)).toBeTrue();
 	expect(matchesComposer(seed(plan, 3, footer), helium)).toBeFalse();
 	expect(matchesComposer(seed(hint), helium, undefined, false, true)).toBeFalse();
 	expect(matchesComposer(seed(plan), helium)).toBeFalse();
 	expect(matchesComposer(seed(hint, 3, footer), helium, undefined, false, true)).toBeFalse();
-	expect(matchesComposer(seed(hint, 3, idle.replace("accept-edits", "auto")), helium)).toBeFalse();
+	const previous = idle.replace("auto", "accept-edits");
+	expect(matchesComposer(seed("Accept-edits mode: file edits auto-approved (shift+tab to cycle)", 3, previous), helium)).toBeFalse();
+	expect(matchesComposer(seed("message", 10, previous), helium, "message")).toBeFalse();
+	expect(matchesComposer(seed("message", 10, footer), helium, "message")).toBeFalse();
+	expect(matchesComposer(seed("message", 10, idle), helium, "message", false, true)).toBeFalse();
 });
 
 test("idle follow-up accepts a padded blank row but not a partial repaint, command prompt or moved cursor", () => {
 	const blank = " ".repeat(rule.length - 2);
 	expect(matchesComposer(seed(blank), helium)).toBeTrue();
-	for (const probe of [seed(blank.slice(1)), seed(blank, 4), seed(blank, 3, "accept-edits · Gemini Helium · low"),
+	for (const probe of [seed(blank.slice(1)), seed(blank, 4), seed(blank, 3, "auto · Gemini Helium · low"),
 		seed(`${blank.slice(1)}x`), seed(`${blank}\r\n${blank}`), seed(`\t${blank.slice(1)}`)]) {
 		expect(matchesComposer(probe, helium)).toBeFalse();
 	}
@@ -73,7 +77,7 @@ test("idle follow-up accepts a padded blank row but not a partial repaint, comma
 
 test("Enter needs a fresh matching paste, not stale transcript text, a menu or an edited chip", () => {
 	const prompt = "OMP coding task 0123456789: call omp__brief for instructions.";
-	expect(matchesComposer(seed(prompt, prompt.length + 3, "accept-edits · Gemini Helium · low"), helium, prompt)).toBe(true);
+	expect(matchesComposer(seed(prompt, prompt.length + 3, "auto · Gemini Helium · low"), helium, prompt)).toBe(true);
 	expect(matchesComposer(seed("[Pasted text #1 +2 lines]"), helium, prompt)).toBe(false);
 	for (const draft of ["hello world!", "1. Yes", "[Pasted text #1 +8 lines]", "[Pasted text #1 +2 lines] and more"]) {
 		expect(matchesComposer(seed(draft), helium, prompt)).toBe(false);

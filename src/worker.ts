@@ -18,6 +18,7 @@ import type { Transcripts } from "./transcript";
 export type Report = (event: string, detail: string) => void;
 interface Scope {
 	agent?: string;
+	readOnlyAgent?: boolean;
 	transcripts?: Transcripts;
 	batch?: Batch;
 	skill?(url: string): Result;
@@ -146,6 +147,7 @@ export class Worker {
 		const plan = pending ? undefined : await planRoute(model, options.reasoning, startup);
 		const harness = plan?.harness ?? previous!.binding.route.harness;
 		const claude = harness === "claude-native";
+		const restricted = readOnly || !claude && this.scope.readOnlyAgent === true;
 		if (claude) await checkContainer(startup);
 		const { job, fresh, path, feedback } = await beginJob(this.workspace, this.store.path, harness, {
 			previous: previous?.work?.id, pending: !!pending, agent: this.scope.agent, batch: this.#batch, readOnly,
@@ -164,7 +166,7 @@ export class Worker {
 			task.brief = active.media.relay(task.brief);
 			const { url } = this.#connect(active, fresh ? undefined : previous!.binding.url);
 			const execute = async (workspace: string) => {
-				if (this.scope.rea && !readOnly) {
+				if (this.scope.rea && !restricted) {
 					const location = `REA only: rea__ tools require absolute paths. Resolve inputs inside your private checkout ${JSON.stringify(workspace)}, never the original project. Other REA operations: use the local rea CLI (--provider ghidra for native analysis).`;
 					task.brief.content.push({ type: "text", text: location });
 					task.prompt += `\n${location}`;
@@ -175,13 +177,13 @@ export class Worker {
 				this.report("route", [route.model, route.effort].filter(Boolean).join(" · "));
 				let record: Journal;
 				if (fresh) {
-					const binding = await launch({ host, workspace, route, url, rea: this.scope.rea }, startup, readOnly);
+					const binding = await launch({ host, workspace, route, url, rea: this.scope.rea }, startup, restricted);
 					record = { binding, work: { id: job.id, source: this.workspace } };
 				} else {
 					record = previous!;
 					if (record.binding.host !== host || record.binding.workspace !== workspace) throw new Error("The original private Omnigent host or checkout changed");
 					if (pending) assertOwner(record.binding, await snapshot(record.binding.id, startup), record.last?.external);
-					else record.binding = await prepare(record.binding, route, startup, record.last?.external);
+					else record.binding = await prepare(record.binding, route, startup, record.last?.external, restricted);
 				}
 				this.journal = record;
 				this.store.save(record);
@@ -191,7 +193,7 @@ export class Worker {
 				});
 				try {
 					if (plan?.pin) await requireClaudePin(job.id, record.binding.id, route.model, startup);
-					const answer = await this.#dispatch(record, job, active, route, task, readOnly);
+					const answer = await this.#dispatch(record, job, active, route, task, restricted);
 					if (readOnly && record.last?.external) await archiveSummary(record.binding, record.last.external);
 					else await stopIdle(record.binding, AbortSignal.timeout(16_000));
 					return answer;

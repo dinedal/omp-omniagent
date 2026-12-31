@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { api, assertTransport, dashboard, request, snapshot, type Route, type Snapshot } from "./api";
 import { coordinationNames } from "./bridge";
 import { nativeEnv, omnigentPython } from "./pickers";
@@ -38,6 +38,10 @@ function reaServer(guest: boolean) {
 			"inspect_analysis_view", "inspect_managed_artifact", "inspect_android_package", "inspect_apktool_client", "inspect_wasm_artifact"] };
 }
 
+function agyArgs(workspace: string, mode: "auto" | "plan" | "accept-edits") {
+	return ["--settings", JSON.stringify({ trustedWorkspaces: [workspace] }), "--mode", mode];
+}
+
 // On macOS a single unrelated non-UTF-8 argv can make `pgrep -f` exit 3.
 // Omnigent then loses the agy RPC reader (including approvals) while its TUI
 // keeps working. Forward only LC_ALL to this runner, never the shared daemon.
@@ -70,7 +74,7 @@ export async function launch(options: Omit<Binding, "id"> & { rea?: boolean }, s
 	// Claude plan mode blocks even the allowlisted brief. Side sessions get a
 	// read-only VM mount and read tools only, not an interactive planning flow.
 	const terminal_launch_args = route.harness === "antigravity-native"
-		? ["--settings", JSON.stringify({ trustedWorkspaces: [workspace] }), "--mode", readOnly ? "plan" : "accept-edits"]
+		? agyArgs(workspace, readOnly ? "plan" : "auto")
 		: ["--setting-sources", "user", "--permission-mode", readOnly ? "default" : "auto", "--strict-mcp-config",
 			"--add-dir", "/attachments", "--allowedTools", claudeCoordination, ...(readOnly ? ["--tools", "Read,Glob,Grep"] : [])];
 	const body = new FormData();
@@ -149,7 +153,7 @@ export async function stopIdle(binding: Binding, signal: AbortSignal, known?: Sn
 
 // Omnigent 0.27's interactive Claude /model writes ~/.claude/settings.json.
 // Instead restart only our idle runner, resuming the same native conversation with launch-time flags.
-export async function prepare(binding: Binding, route: Route, signal: AbortSignal, expectedExternal?: string): Promise<Binding> {
+export async function prepare(binding: Binding, route: Route, signal: AbortSignal, expectedExternal?: string, readOnly = false): Promise<Binding> {
 	const { id } = binding;
 	assertTransport(binding.route.harness, binding.workspace);
 	if (route.harness !== binding.route.harness) throw new Error("Cross-harness switches need a fresh binding");
@@ -158,16 +162,29 @@ export async function prepare(binding: Binding, route: Route, signal: AbortSigna
 	if (state.pending_inputs?.length || state.pending_elicitations?.length || state.blocked_on || state.status === "running" || state.status === "waiting") {
 		throw new Error("Omnigent has unfinished work. Resolve it in the dashboard first.");
 	}
-	const changing = route.model !== state.model_override || route.effort !== (state.reasoning_effort ?? undefined);
+	// Upgrade only our own previous default. Don't replace a dashboard operator's
+	// custom flags, weaken a saved plan, or restart work awaiting reconciliation.
+	let terminal_launch_args: string[] | undefined;
+	if (route.harness === "antigravity-native") {
+		const desired = agyArgs(binding.workspace, readOnly ? "plan" : "auto");
+		if (!isDeepStrictEqual(state.terminal_launch_args, desired)) {
+			if (!isDeepStrictEqual(state.terminal_launch_args, agyArgs(binding.workspace, "accept-edits")) &&
+				!(readOnly && isDeepStrictEqual(state.terminal_launch_args, agyArgs(binding.workspace, "auto")))) {
+				throw new Error("The saved AGY launch settings differ from this role. Inspect the native session or start a new worker.");
+			}
+			terminal_launch_args = desired;
+		}
+	}
+	const changing = !!terminal_launch_args || route.model !== state.model_override || route.effort !== (state.reasoning_effort ?? undefined);
 	const external = state.external_session_id;
 	if (changing) {
 		if (state.status !== "idle" || !external || state.background_work_running || state.background_task_count) {
-			throw new Error("Only an idle, resumable native session can change model or effort");
+			throw new Error("Only an idle, resumable native session can change launch settings");
 		}
 		if (state.runner_online) await stopIdle(binding, signal, state);
 		const patched = await request(`/sessions/${id}`, signal, {
 			method: "PATCH", headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ silent: true, ...selection(route) }),
+			body: JSON.stringify({ silent: true, ...selection(route), terminal_launch_args }),
 		});
 		await patched.body?.cancel();
 	}
@@ -176,7 +193,8 @@ export async function prepare(binding: Binding, route: Route, signal: AbortSigna
 		else await event(id, "retry_session", signal);
 		state = await snapshot(id, signal);
 		assertOwner(binding, state, external);
-		if (state.model_override !== route.model || (state.reasoning_effort ?? undefined) !== route.effort) {
+		if (state.model_override !== route.model || (state.reasoning_effort ?? undefined) !== route.effort ||
+			terminal_launch_args && !isDeepStrictEqual(state.terminal_launch_args, terminal_launch_args)) {
 			throw new Error("Omnigent did not retain the requested launch selection");
 		}
 	}

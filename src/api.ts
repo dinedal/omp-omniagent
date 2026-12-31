@@ -86,6 +86,7 @@ export interface Snapshot {
 	status: string;
 	runner_online: boolean;
 	terminal_pending: boolean;
+	terminal_launch_args?: string[] | null;
 	background_work_running?: boolean;
 	background_task_count?: number;
 	archived: boolean;
