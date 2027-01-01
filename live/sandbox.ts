@@ -143,12 +143,18 @@ raise RuntimeError("Claude never rendered its permission mode")`], signal);
 				const ended = once(vm.ended, "abort", { signal });
 				vm.close();
 				await ended;
+				// On restart, /run can still contain the old config and public
+				// key while boot rotates the private host key.
+				const exec = ["/usr/local/bin/container", "exec", `omp-claude-${id}`, "sh", "-ec"];
+				execFileSync(exec[0], [...exec.slice(1), "mv /run/hostkey /run/test-rotating-key"]);
+				const rotation = Bun.spawn([...exec, "sleep 1; mv /run/test-rotating-key /run/hostkey"], { signal });
 				const resumed = await connectGuest(job, relay.url, signal);
 				try {
+					assert.equal(await rotation.exited, 0);
 					const recovered = await inGuest(resumed, () => localHost(signal));
 					assert.equal(resumed.hostname, vm.hostname);
 					assert.ok(recovered);
-					console.log("PASS reconnect to running guest and reuse coordination port");
+					console.log("PASS reconnect waited for a usable SSH host key and reused the coordination port");
 				} finally { resumed.close(); }
 			}
 		} finally { vm.close(); }

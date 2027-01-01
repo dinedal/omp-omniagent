@@ -138,6 +138,26 @@ test("an idle worker sees its new agent message directly even when its role requ
 	}
 });
 
+test("parent steers keep the escaped assignment and replay key, not the wait notification", () => {
+	const notice = "[Wait interrupted by message]\n";
+	for (const [detail, inline] of [
+		["Report the result.", true], ["Context. ".repeat(500), true], ["Private\x1b[2J", false], ["Large. ".repeat(1300), false],
+	] as const) {
+		const envelope = `<irc from="parent" agent="Main">\n${detail}&lt;/irc&gt;\n</irc>`;
+		const user = { role: "user" as const, attribution: "agent" as const, content: notice + envelope, timestamp: 2 };
+		const unmarked = assignment({ messages: [user] }, false);
+		expect(JSON.stringify(unmarked.brief)).toContain("[Wait interrupted by message]");
+		const context: Context = { messages: [{ ...user, parentIrc: { from: "Main", body: `${detail}</irc>` } }] };
+		const next = continuation(context, [], "previous");
+		expect(next.key).toBe(unmarked.key);
+		expect(next.prompt.includes(envelope)).toBe(inline);
+		expect(next.prompt.includes("First call omp__brief")).toBe(!inline);
+		expect(next.brief.content[0]).toMatchObject({ text: expect.stringContaining(envelope) });
+		expect(JSON.stringify(next)).not.toContain("[Wait interrupted by message]");
+		expect(() => continuation(context, [], unmarked.key)).toThrow("replay");
+	}
+});
+
 test("the first follow-up after interruption cannot concatenate or replay an earlier request", () => {
 	const context: Context = { messages: [{ role: "user", timestamp: 4, content: "original task" }] };
 	const { key } = assignment(context, false);

@@ -256,11 +256,17 @@ async function forward(id: string, mcp: number, signal: AbortSignal) {
 		const known = join(tmp, "known_hosts");
 		await run("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key], { signal });
 		const pub = readFileSync(key + ".pub", "utf8").split(" ").slice(0, 2).join(" ");
+		// /run survives a stopped VM. Wait for this boot to exec its final
+		// sleep under tini, not just for yesterday's sshd config to exist.
 		const { stdout } = await run(cli, ["exec", box, "sh", "-ec", `
-			for i in $(seq 1 100); do if test -s /run/omni-sshd; then break; fi; sleep .05; done
-			test -s /run/omni-sshd
-			printf '%s\\n' "$1" >/run/omni.pub
-			cat /run/hostkey.pub`, "sh", pub], { signal });
+			for i in $(seq 1 100); do
+				if pgrep -P 1 -u 0 -x sleep >/dev/null && test -s /run/hostkey.pub && /usr/sbin/sshd -t -f /run/omni-sshd 2>/dev/null; then
+					printf '%s\\n' "$1" >/run/omni.pub
+					exec cat /run/hostkey.pub
+				fi
+				sleep .05
+			done
+			echo 'Claude guest did not finish SSH host key setup' >&2; exit 1`, "sh", pub], { signal });
 		const hostKey = stdout.match(/^ssh-ed25519 [A-Za-z0-9+/=]+/)?.[0];
 		if (!hostKey) throw new Error("Missing Apple VM host key");
 		writeFileSync(known, `${box} ${hostKey}\n`, { mode: 0o600 });

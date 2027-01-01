@@ -49,6 +49,7 @@ export class Worker {
 	journal?: Journal;
 	link?: string;
 	#active?: Active;
+	#late?: { id: string; name: string; result: Answer | Error };
 	#endpoint?: Endpoint;
 	#unlisten?: () => void;
 	#batch?: Batch;
@@ -69,6 +70,19 @@ export class Worker {
 			await this.#active.completion;
 			signal?.throwIfAborted();
 		}
+		// An MCP client can time out and finish while OMP is still executing
+		// a wait. Its answer belongs to exactly that outstanding tool result.
+		if (this.#late) {
+			const { id, name, result } = this.#late;
+			const last = context.messages.findLast(m => m.role === "toolResult" || m.role === "assistant" || m.role === "user" && !m.synthetic);
+			if (last?.role === "toolResult") {
+				if (last.toolCallId !== id || last.toolName !== name) throw new Error("Mismatched OMP tool result");
+				this.#late = undefined;
+				if (result instanceof Error) throw result;
+				return result;
+			}
+			this.#late = undefined;
+		}
 		const tools = permittedTools(context, options);
 		let active = this.#active;
 		if (active) {
@@ -77,17 +91,17 @@ export class Worker {
 		} else {
 			active = this.#active = { steps: new Steps(), abort: new AbortController(), media: new Media(), tools };
 			const owner = active;
-			active.completion = this.#run(owner, model, context, options).then(
-				answer => owner.steps.end(answer), error => {
-					owner.error = error instanceof Error ? error : new Error("Omnigent worker failed");
-					owner.steps.end(owner.error);
-				},
-			).finally(() => {
+			const finish = (result: Answer | Error) => {
+				const tool = owner.steps.parked;
+				if (tool && !owner.abort.signal.aborted) this.#late = { id: tool.id, name: tool.name, result };
+				owner.steps.end(result);
 				owner.media.close();
-				if (this.#active === owner) {
-					this.#unlisten?.();
-					this.#active = undefined;
-				}
+				this.#unlisten?.();
+				this.#active = undefined;
+			};
+			active.completion = this.#run(owner, model, context, options).then(finish, error => {
+				owner.error = error instanceof Error ? error : new Error("Omnigent worker failed");
+				finish(owner.error);
 			});
 		}
 		this.#unlisten?.();
@@ -164,6 +178,10 @@ export class Worker {
 			if (claude) active.media = new Media(join(job.dir, "attachments"));
 			const task = active.assignment = resume ? continuation(context, active.tools, resume.key, previous?.cancelled?.key) :
 				fresh ? assignment({ ...context, tools: active.tools }, true, kind) : request;
+			const history = kind === "main" && this.scope.transcripts;
+			if (history) this.#record(active, () => {
+				active.record = history.start(job.id, this.scope.agent ?? "Main", model.id, pending ? previous!.binding.route : undefined, task.key);
+			});
 			if (feedback) {
 				// Only a fresh instruction from OMP can reopen a failed candidate.
 				// Keep diagnostic output out of terminal input and the replay key.
@@ -195,10 +213,6 @@ export class Worker {
 				}
 				this.journal = record;
 				this.store.save(record);
-				const history = kind === "main" && this.scope.transcripts;
-				if (history) this.#record(active, () => {
-					active.record = history.start(job.id, this.scope.agent ?? "Main", model.id, route, task.key);
-				});
 				try {
 					if (plan?.pin) await requireClaudePin(job.id, record.binding.id, route.model, startup);
 					consumeCheckpoint?.();
@@ -292,9 +306,11 @@ export class Worker {
 				this.report("cancelled", dashboard(id));
 			},
 			onSent: (cursor, inputId) => {
+				const first = !record.pending;
 				delete record.cancelled;
 				record.pending = { key: task.key, cursor, inputId };
 				this.store.save(record);
+				if (first) this.#record(active, () => active.record?.dispatched(route));
 			},
 		});
 		const effort = !agy && result.external ? await observeClaude(job.id, id, result.external) : undefined;
@@ -318,6 +334,7 @@ export class Worker {
 	}
 
 	async cancel() {
+		this.#late = undefined;
 		const active = this.#active;
 		if (!active) return;
 		active.abort.abort();

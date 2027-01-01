@@ -75,6 +75,24 @@ test("a brief receipt survives a missing native feed and the approval link disap
 	} finally { book.close(); }
 });
 
+test("a failed follow-up supersedes completed status without claiming dispatch or erasing the previous answer", () => {
+	const book = new Transcripts(null);
+	try {
+		const first = book.start("job", "Reader", "haiku", claude, "first");
+		first.item({ type: "message", id: "reply", role: "assistant", content: [{ type: "output_text", text: "previous answer" }] });
+		first.finish("completed");
+		const follow = book.start("job", "Reader", "haiku", undefined, "follow");
+		expect(book.latest("Reader")).toMatchObject({ key: "follow", status: "starting" });
+		follow.finish("interrupted");
+		expect(book.latest("job")?.status).toBe("interrupted");
+		expect(book.view({ agent: "job" })).toMatch(/previous answer[\s\S]*no prompt sent/);
+		const fresh = book.start("job", "Reader", "haiku", undefined, "new");
+		fresh.dispatched(claude);
+		expect(book.latest("job")).toMatchObject({ key: "new", status: "running", native: "claude-haiku-5-5 · low" });
+		expect(book.view({ agent: "Reader", limit: 1 })).not.toContain("no prompt sent");
+	} finally { book.close(); }
+});
+
 test("after restart use the newest interrupted turn, not another checkout or the last successful assignment", () => {
 	const dir = temp();
 	const book = new Transcripts(dir);

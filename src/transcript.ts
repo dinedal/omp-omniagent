@@ -22,7 +22,7 @@ export interface NativeItem {
 interface Run { work: string; agent: string; profile: string; native: string; status: string; pid: number }
 
 function stateOf(run: Run) {
-	const live = run.status === "running" || run.status.startsWith("approval required:");
+	const live = run.status === "starting" || run.status === "running" || run.status.startsWith("approval required:");
 	return live && !processAlive(run.pid) ? "interrupted" : run.status;
 }
 
@@ -117,15 +117,24 @@ export class Transcripts {
 		this.#open(false)?.query("UPDATE runs SET status=? WHERE work=?").run(armed ? "resumable" : "interrupted", work);
 	}
 
-	start(work: string, agent: string, profile: string, route: Route, key: string) {
+	start(work: string, agent: string, profile: string, route: Route | undefined, key: string) {
 		const db = this.#open(true)!;
-		const native = [route.model, route.effort].filter(Boolean).join(" · ");
-		db.query("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?)").run(work, agent, profile, native, "running", process.pid, Date.now());
+		// Reserve the attempt before VM startup, but never attribute the prior
+		// native route or a successful dispatch to a failed connection.
+		const record = (selected?: Route) => {
+			const native = selected ? [selected.model, selected.effort].filter(Boolean).join(" · ") : "";
+			db.query("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?)")
+				.run(work, agent, profile, native, selected ? "running" : "starting", process.pid, Date.now());
+			db.query(`INSERT INTO events(work,event,body) VALUES (?,?,?)
+				ON CONFLICT(work,event) DO UPDATE SET body=excluded.body`)
+				.run(work, `turn:${key}`, `turn: omni-${profile} → ${native || "no prompt sent"}`);
+		};
+		record(route);
 		const append = (id: string, body: string) => db.query("INSERT OR IGNORE INTO events(work,event,body) VALUES (?,?,?)").run(work, id, body);
-		append(`turn:${key}`, `turn: omni-${profile} → ${native}`);
 		const commands = new Set<string>();
 		const status = (value: string) => db.query("UPDATE runs SET status=?, updated=? WHERE work=?").run(value, Date.now(), work);
 		return {
+			dispatched(selected: Route) { record(selected); },
 			brief() { append(`brief:${key}`, "Native worker requested the OMP assignment (omp__brief)."); },
 			approval(waiting: boolean, link: string, summary?: string) {
 				// A guest's dashboard URL is valid only while that guest is running.
@@ -163,7 +172,8 @@ export class Transcripts {
 			const next = !seen.has(r.agent) && selected?.(r.agent);
 			seen.add(r.agent);
 			const label = state === "running" || state.startsWith("approval required:") ? "active" : "last route";
-			return `${r.agent} · ${state} · omni-${r.profile} · ${label}: ${r.native}${next ? ` · selected: ${next} (next turn)` : ""} · work ${r.work} · history://${r.agent}?detail=full`;
+			const route = r.native ? `${label}: ${r.native}` : "no prompt sent";
+			return `${r.agent} · ${state} · omni-${r.profile} · ${route}${next ? ` · selected: ${next} (next turn)` : ""} · work ${r.work} · history://${r.agent}?detail=full`;
 		});
 		for (const [id, role] of known) if ((!named || named === id.toLowerCase()) && !seen.has(id)) {
 			lines.push(`${id} · ${role} · OMP only (starting or predates native recording) · history://${id}?detail=full`);

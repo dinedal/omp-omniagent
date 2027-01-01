@@ -85,7 +85,7 @@ try {
 		const job = receipt.work!.id;
 		const deny = () => ({ isError: true, content: [] });
 		const relay = bridge({ tools: () => [], brief: deny, inbox: deny, send: async () => deny() });
-		const vm = await connectGuest({ id: job, dir: realpathSync(join(state, identity(workspace), job)), repo: { scope: "." } }, relay.url, options.signal);
+		const vm = await connectGuest({ id: job, dir: realpathSync(join(state, identity(workspace), job)), repo: { scope: "." } }, relay.url, options.signal, false, "resume");
 		try { await vm.start(); await inGuest(vm, messages); }
 		finally { relay.close(); vm.close(); await stopContainer(job); }
 	}
