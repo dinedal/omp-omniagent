@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { Harness } from "./api";
-import { capture, createCheckout, dependencyInputs, integrate, repository } from "./checkout";
+import { capture, createCheckout, dependencyInputs, integrate, repository, type PreparedSnapshot } from "./checkout";
 import { hasCheckpoint, stopContainer, type RuntimeImage } from "./container";
 import { projectImage } from "./images";
 import { lockFile, processAlive, project, read, savePrivate, stateRoot, Store, type Journal } from "./store";
@@ -23,7 +23,8 @@ export interface Job {
 	batch?: Batch;
 	pid: number;
 	policy: Policy;
-	stage: "running" | "idle" | "ready" | "checks-failed" | "blocked" | "interrupted" | "resumable" | "merged";
+	stage: "running" | "idle" | "ready" | "checks-failed" | "blocked" | "interrupted" | "resumable" | "refreshing" | "merged";
+	archived?: boolean;
 	resume?: { session: string; external: string; key: string };
 	files: string[];
 	reason?: string;
@@ -69,10 +70,12 @@ function approved(repo: Repo, requested?: string) {
 
 type Target = { agent: string; work: string };
 
-function retained(repo: Repo, cwd: string, target: Target) {
+function retained(repo: Repo, cwd: string, target: Target, refresh = false) {
 	const job = load(repo.root, target.work);
-	if (!job || (job.agent ?? "Main") !== target.agent || alive(job) ||
-		!["running", "interrupted", "resumable"].includes(job.stage)) throw new Error("No interrupted worker with this identity");
+	const allowed = refresh ? ["idle", "ready", "blocked", "checks-failed"] : ["running", "interrupted", "resumable"];
+	if (!job || (job.agent ?? "Main") !== target.agent || alive(job) || !allowed.includes(job.stage)) {
+		throw new Error(`No ${refresh ? "completed" : "interrupted"} worker with this identity`);
+	}
 	const file = basename(job.owner);
 	if (!/^[\da-f]{64}\.json$/.test(file) || job.owner !== join(stateRoot(), file) || realpathSync(job.owner) !== join(realpathSync(stateRoot()), file)) {
 		throw new Error("Invalid worker journal owner");
@@ -110,8 +113,15 @@ export async function allowFollowUp(cwd: string, target: Target, key: string,
 	});
 }
 
+function pin(repo: Repo, snapshot: PreparedSnapshot) {
+	if (snapshot.root !== repo.root) throw new Error("Snapshot belongs to another OMP repository. No worker launched.");
+	repo.snapshot = snapshot.info;
+	repo.base = snapshot.info.baseSha;
+}
+
 export async function beginJob(cwd: string, owner: string, harness: Harness, options: {
 	previous?: string; pending?: boolean; agent?: string; batch?: Batch; readOnly?: boolean; binding?: string;
+	snapshot?: PreparedSnapshot; pinned?: boolean;
 } = {}) {
 	const repo = await repository(cwd);
 	const { job, fresh, feedback, resume } = await locked(repo.root, async () => {
@@ -120,6 +130,15 @@ export async function beginJob(cwd: string, owner: string, harness: Harness, opt
 		const all = list(repo.root);
 		if (all.some(j => j.owner === owner && alive(j))) throw new Error("This Omnigent worker is already active");
 		const prior = all.find(j => j.id === options.previous && j.owner === owner);
+		if (prior?.stage === "refreshing") throw new Error("Incomplete snapshot refresh. Inspect the retained checkout before continuing.");
+		if (options.pinned && !prior?.repo.snapshot) throw new Error("Pinned checkout unavailable. Launch a fresh task with its snapshot ref.");
+		if (options.snapshot) {
+			if (prior) throw new Error("Use omni_refresh to replace an existing worker baseline");
+			pin(repo, options.snapshot);
+		} else if (prior?.repo.snapshot) {
+			repo.snapshot = prior.repo.snapshot;
+			repo.base = prior.repo.base;
+		}
 		if (prior && ["running", "interrupted"].includes(prior.stage) && !options.pending) {
 			throw new Error(`Interrupted worker ${prior.id}. No prompt sent. Inspect /omni transcript ${prior.id} before /omni resume ${prior.id}.`);
 		}
@@ -131,6 +150,7 @@ export async function beginJob(cwd: string, owner: string, harness: Harness, opt
 			prior.repo.branch === repo.branch && (prior.repo.base === repo.base || prior.stage !== "idle") && !options.readOnly &&
 			prior.image?.name === image?.name;
 		if (options.pending && !reusable) throw new Error("Cannot recover the private checkout for an unconfirmed dispatch. Do not repeat it.");
+		if (prior?.repo.snapshot && !reusable) throw new Error("Pinned worker identity, scope, branch or image changed. Launch a fresh task with a snapshot ref.");
 		if (prior?.stage === "resumable" && (!reusable || !prior.resume || prior.resume.session !== options.binding ||
 			prior.agent !== options.agent || options.pending)) throw new Error("Cannot resume a different worker, scope, branch or harness");
 		if (prior && !reusable && prior.stage !== "merged" && prior.stage !== "idle") {
@@ -144,14 +164,15 @@ export async function beginJob(cwd: string, owner: string, harness: Harness, opt
 		}
 		const retained = reusable && prior.stage !== "idle" ? prior : undefined;
 		const policy = retained && retained.policy !== "verified" ? retained.policy : config.policy;
-		const job: Job = { id, dir, repo: reusable ? prior.repo : repo, owner, harness, image, policy: options.readOnly ? "never" : policy,
-			agent: options.agent, batch: retained?.batch ?? options.batch, stage: "running", pid: process.pid, files: [] };
+		const job: Job = { id, dir, repo: reusable ? prior.repo : repo, owner, harness, image,
+			policy: options.readOnly ? "never" : repo.snapshot && policy === "verified" ? "manual" : policy,
+			agent: options.agent, batch: retained?.batch ?? options.batch, archived: prior?.archived, stage: "running", pid: process.pid, files: [] };
 		save(job);
 		return { job, fresh: !reusable, feedback: retained?.stage === "checks-failed" ? retained.reason : undefined, resume: retained?.resume };
 	});
 	try {
 		if (fresh) {
-			await createCheckout(job.repo, job.dir);
+			await createCheckout(job.repo, job.dir, options.snapshot);
 			// Never rewrite on resume. GC compares inode change times (including
 			// ignored files and .git) to this pre-dispatch marker outside the VM.
 			savePrivate(join(job.dir, "origin.json"), job);
@@ -164,6 +185,52 @@ export async function beginJob(cwd: string, owner: string, harness: Harness, opt
 		else interruptJob(job, error);
 		throw error;
 	}
+}
+
+// Replace the checkout only after the new tree and original stopped session
+// have both been verified. Keep the old checkout (including ignored files)
+// and export outside the worker mount until explicit discard or integration.
+export async function refreshJob(cwd: string, target: Target, prepared: PreparedSnapshot,
+	confirm: (job: Job, journal: Journal) => Promise<void>) {
+	const repo = await repository(cwd);
+	pin(repo, prepared);
+	return locked(repo.root, async () => {
+		const { job, journal } = retained(repo, cwd, target, true);
+		repo.scope = approved(repo, settings(repo.root).scope);
+		if (!job.repo.snapshot || job.repo.branch !== repo.branch || job.repo.scope !== repo.scope ||
+			journal.pending || !journal.last?.external) throw new Error("Refresh requires a completed pinned worker on the same branch and scope, with confirmed dispatch");
+		if (job.harness === "claude-native" && (await projectImage(repo)).name !== job.image?.name) {
+			throw new Error("Snapshot requires a different Claude image. Launch a fresh resolver with the new ref.");
+		}
+		const stage = mkdtempSync(join(job.dir, ".refresh-"));
+		const archive = join(job.dir, `previous-${randomUUID()}`);
+		const next: Job = { ...job, repo, stage: "idle", files: [], archived: true, reason: undefined, batch: undefined };
+		try {
+			await createCheckout(repo, stage, prepared);
+			await confirm(job, journal);
+			mkdirSync(archive, { mode: 0o700 });
+			savePrivate(join(archive, "job.json"), job);
+			save({ ...job, stage: "refreshing" });
+			const moved: [string, string][] = [];
+			const move = (from: string, to: string, file: string) => {
+				const path = join(from, file);
+				if (!existsSync(path)) return;
+				renameSync(path, join(to, file));
+				moved.push([join(to, file), path]);
+			};
+			try {
+				for (const file of ["work", "baseline.pack", "origin.json", "changes.patch"]) move(job.dir, archive, file);
+				for (const file of ["work", "baseline.pack"]) move(stage, job.dir, file);
+				savePrivate(join(job.dir, "origin.json"), next);
+				save(next);
+			} catch (error) {
+				for (const [from, to] of moved.reverse()) renameSync(from, to);
+				save(job);
+				throw error;
+			}
+			return { work: job.id, archive };
+		} finally { rmSync(stage, { recursive: true, force: true }); }
+	});
 }
 
 function reason(error: unknown) {
@@ -253,6 +320,10 @@ export async function finishJob(job: Job, signal: AbortSignal, readOnly = false,
 		job.stage = job.files.length ? "ready" : "idle";
 		save(job);
 		if (job.stage === "idle") await onIdle?.();
+		if (job.repo.snapshot) {
+			const result = job.files.length ? `Worker-only patch retained. See omni_transcript({agent:"${job.id}"}) for workerPatch.` : "No worker changes.";
+			return `Work ${job.id} · treeSha=${job.repo.snapshot.treeSha}. ${result} No automatic merge.`;
+		}
 		const config = settings(job.repo.root);
 		const batch = job.batch;
 		const peers = batch ? list(job.repo.root).filter(j => j.batch?.id === batch.id) : [job];
@@ -273,11 +344,26 @@ export async function finishJob(job: Job, signal: AbortSignal, readOnly = false,
 	});
 }
 
+export function baselineLabel(repo: Repo) {
+	const seed = repo.snapshot;
+	return seed ? `baseSha=${seed.baseSha} · treeSha=${seed.treeSha} · headSha=${seed.headSha}${seed.patchSha256 ? ` · patchSha256=${seed.patchSha256}` : ""}` :
+		`${repo.branch}@${repo.base.slice(0, 10)}`;
+}
+
+export async function snapshotReport(cwd: string, target: Target) {
+	const job = load((await repository(cwd)).root, target.work);
+	if (!job?.repo.snapshot || (job.agent ?? "Main") !== target.agent) return;
+	const delta = ["ready", "checks-failed", "blocked"].includes(job.stage) && job.files.length ?
+		`workerPatch=${join(job.dir, "changes.patch")} · ${job.files.length} files (worker changes only, coordinator path)` :
+		job.stage === "idle" ? "No worker changes." : "No completed worker patch.";
+	return `Pinned baseline · ${baselineLabel(job.repo)}\n${delta}`;
+}
+
 function describe(job: Job) {
 	const stage = job.stage === "running" && !alive(job) ? "interrupted" : job.stage;
 	const platform = job.harness !== "claude-native" ? "agy · macOS" : hasCheckpoint(job.dir) ?
 		"Claude · checkpoint saved" : `Apple Container · omp-claude-${job.id} · ${job.image?.name ?? "previous image"}`;
-	return `${job.id}${job.agent ? ` (${job.agent})` : ""} · ${platform} · ${stage} · ${job.repo.branch}@${job.repo.base.slice(0, 10)} · ${job.repo.scope} · ${job.files.length} files${job.reason ? `\n${job.reason}` : ""}\n${join(job.dir, "work")}`;
+	return `${job.id}${job.agent ? ` (${job.agent})` : ""} · ${platform} · ${stage} · ${baselineLabel(job.repo)} · ${job.repo.scope} · ${job.files.length} files${job.reason ? `\n${job.reason}` : ""}\n${join(job.dir, "work")}`;
 }
 
 export async function control(cwd: string, input: string, signal: AbortSignal) {
@@ -305,7 +391,7 @@ export async function control(cwd: string, input: string, signal: AbortSignal) {
 		}
 		if (action === "cleanup") {
 			const all = list(root);
-			const done = all.filter(j => j.stage === "merged" || j.stage === "idle" &&
+			const done = all.filter(j => j.stage === "merged" || j.stage === "idle" && !j.archived &&
 				(!j.batch || !all.some(peer => peer.batch?.id === j.batch!.id && peer.stage !== "idle" && peer.stage !== "merged")));
 			for (const job of done) await remove(job);
 			return `Removed ${done.length} completed worktrees. Pending changes and interrupted jobs retained.`;

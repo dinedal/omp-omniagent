@@ -106,8 +106,9 @@ export class Transcripts {
 	}
 
 	latest(name: string) {
-		const run = this.#open(false)?.query<Run & { key: string | null }, [string, string]>(
-			`SELECT *, (SELECT substr(event,6) FROM events WHERE work=runs.work AND event LIKE 'turn:%' ORDER BY seq DESC LIMIT 1) AS key
+		const run = this.#open(false)?.query<Run & { key: string | null; pinned: number }, [string, string]>(
+			`SELECT *, EXISTS(SELECT 1 FROM events WHERE work=runs.work AND event LIKE 'baseline:%') AS pinned,
+			(SELECT substr(event,6) FROM events WHERE work=runs.work AND event LIKE 'turn:%' ORDER BY seq DESC LIMIT 1) AS key
 			FROM runs WHERE agent=? COLLATE NOCASE OR work=? ORDER BY updated DESC, rowid DESC LIMIT 1`,
 		).get(name, name);
 		if (run) return { ...run, status: stateOf(run) };
@@ -135,6 +136,7 @@ export class Transcripts {
 		const status = (value: string) => db.query("UPDATE runs SET status=?, updated=? WHERE work=?").run(value, Date.now(), work);
 		return {
 			dispatched(selected: Route) { record(selected); },
+			baseline(label: string) { append(`baseline:${key}`, `Verified baseline: ${label}`); },
 			brief() { append(`brief:${key}`, "Native worker requested the OMP assignment (omp__brief)."); },
 			approval(waiting: boolean, link: string, summary?: string) {
 				// A guest's dashboard URL is valid only while that guest is running.

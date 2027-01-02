@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { beginJob, control, finishJob, interruptJob } from "../src/jobs";
+import { beginJob, control, finishJob, interruptJob, refreshJob, snapshotReport } from "../src/jobs";
+import { prepareSnapshot, repository } from "../src/checkout";
 import { resumeWorker } from "../src/recovery";
 import { Transcripts } from "../src/transcript";
 import { collect } from "../src/gc";
@@ -36,6 +37,63 @@ async function fixture(run: (root: string, action: (command: string) => Promise<
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+test("pinned jobs keep their baseline across parent drift and refuse fallback or publishing to a different tree", () => fixture(async (root, action) => {
+	const baseSha = (await repository(root)).base;
+	const snapshot = await prepareSnapshot(root, { baseSha });
+	const git = (...args: string[]) => execFileSync("/usr/bin/git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd: root });
+	writeFileSync(join(root, "lib/input"), "new tip\n");
+	git("add", "lib/input");
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "advance");
+	await action("verify test -f lib/new");
+	const { job, path } = await beginJob(root, "owner", agy, { agent: "Writer", snapshot });
+	assert.equal(readFileSync(join(path, "lib/input"), "utf8"), "base\n");
+	await finishJob(job, signal());
+	const again = await beginJob(root, "owner", agy, { previous: job.id, agent: "Writer", pinned: true });
+	assert.equal(again.path, path);
+	writeFileSync(join(path, "lib/new"), "worker\n");
+	assert.match((await finishJob(again.job, signal()))!, /retained/);
+	const report = await snapshotReport(root, { work: job.id, agent: "Writer" });
+	assert.ok(report?.includes(baseSha) && report.includes(snapshot.info.treeSha) && report.includes("workerPatch="));
+	await assert.rejects(action(`merge ${job.id}`), /pinned tree/);
+	assert.equal(existsSync(join(root, "lib/new")), false);
+	await action(`discard ${job.id}`);
+	await assert.rejects(beginJob(root, "owner", agy, { previous: job.id, pinned: true }), /Pinned checkout unavailable/);
+	const plain = await beginJob(root, "plain", agy);
+	assert.equal(readFileSync(join(plain.path, "lib/input"), "utf8"), "new tip\n");
+}), 15000);
+
+test("refresh refuses a busy or changed session and preserves the previous checkout and export", () => fixture(async (root, action) => {
+	const snapshot = await prepareSnapshot(root, { baseSha: (await repository(root)).base });
+	const store = new Store(root, "writer");
+	const { job, path } = await beginJob(root, store.path, agy, { agent: "Author", snapshot });
+	const target = { work: job.id, agent: "Author" };
+	const binding = { workspace: path, id: "b".repeat(32), host: "local", url: "local", route: { harness: agy, model: "helium" } } as const;
+	const record = { binding, work: { id: job.id, source: root, pinned: true }, last: { key: "first", external: "session" } };
+	store.save(record);
+	const refresh = () => refreshJob(root, target, snapshot, async (_job, journal) => {
+		assert.equal(journal.last?.external, "session");
+	});
+	await assert.rejects(refresh(), /completed/);
+	writeFileSync(join(path, "candidate"), "before refresh\n");
+	await finishJob(job, signal());
+	store.save({ ...record, pending: { key: "unknown" } });
+	await assert.rejects(refresh(), /confirmed dispatch/);
+	store.save(record);
+	await assert.rejects(refreshJob(root, target, snapshot, async () => { throw new Error("still running"); }), /still running/);
+	assert.equal(readFileSync(join(path, "candidate"), "utf8"), "before refresh\n");
+	const { archive } = await refresh();
+	assert.equal(readFileSync(join(archive, "work/candidate"), "utf8"), "before refresh\n");
+	assert.match(readFileSync(join(archive, "changes.patch"), "utf8"), /\+before refresh/);
+	assert.equal(existsSync(join(path, "candidate")), false);
+	assert.deepEqual(store.load(), record);
+	await action("cleanup");
+	assert.ok(existsSync(path));
+	const next = await beginJob(root, store.path, agy, { previous: job.id, pinned: true, agent: "Author" });
+	assert.equal(next.path, path);
+	await finishJob(next.job, signal());
+	await action(`discard ${job.id}`);
+}), 15000);
 
 test("verified batches land once, only after both workers and an independent check pass", () => fixture(async (root, action) => {
 	await action("verify test -f first && test -f second && echo stray > generated");

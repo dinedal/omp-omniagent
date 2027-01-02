@@ -11,7 +11,8 @@ import { Steps, failure, type Answer } from "./steps";
 import { cancelAgy, sendAgy } from "./terminal";
 import { observeClaude, requireClaudePin } from "./quota";
 import { Media } from "./media";
-import { beginJob, finishJob, interruptJob, type Batch, type Job } from "./jobs";
+import { baselineLabel, beginJob, finishJob, interruptJob, type Batch, type Job } from "./jobs";
+import type { PreparedSnapshot } from "./checkout";
 import { checkContainer, checkpointGuest, connectGuest, stopContainer } from "./container";
 import { followUp, type Transcripts } from "./transcript";
 
@@ -21,6 +22,7 @@ interface Scope {
 	readOnlyAgent?: boolean;
 	transcripts?: Transcripts;
 	batch?: Batch;
+	snapshot?: PreparedSnapshot;
 	skill?(url: string): Result;
 	rea?: boolean;
 	peer?(id: string): boolean;
@@ -165,9 +167,10 @@ export class Worker {
 		if (claude) await checkContainer(startup);
 		const { job, fresh, path, feedback, resume } = await beginJob(this.workspace, this.store.path, harness, {
 			previous: previous?.work?.id, binding: previous?.binding.id, pending: !!pending, agent: this.scope.agent, batch: this.#batch, readOnly,
+			snapshot: previous?.work?.pinned ? undefined : this.scope.snapshot, pinned: previous?.work?.pinned,
 		});
 		this.#batch = undefined;
-		this.report("worktree", `${job.id} · ${claude ? "Apple Container" : "macOS"} · ${job.repo.branch}@${job.repo.base.slice(0, 10)}`);
+		this.report("worktree", `${job.id} · ${claude ? "Apple Container" : "macOS"} · ${baselineLabel(job.repo)}`);
 		let home: Awaited<ReturnType<typeof checkpointGuest>> | undefined;
 		const retainDisk = (error: unknown) => {
 			this.report("retained", `${job.id} · Claude VM retained · ${error instanceof Error ? error.message.split("\n")[0] : "checkpoint unavailable"}`);
@@ -181,6 +184,7 @@ export class Worker {
 			const history = kind === "main" && this.scope.transcripts;
 			if (history) this.#record(active, () => {
 				active.record = history.start(job.id, this.scope.agent ?? "Main", model.id, pending ? previous!.binding.route : undefined, task.key);
+				if (job.repo.snapshot) active.record.baseline(baselineLabel(job.repo));
 			});
 			if (feedback) {
 				// Only a fresh instruction from OMP can reopen a failed candidate.
@@ -193,6 +197,7 @@ export class Worker {
 			const execute = async (workspace: string, consumeCheckpoint?: () => void) => {
 				if (kind !== "compact") {
 					let location = `Resolve file paths inside your private checkout ${JSON.stringify(workspace)}, never the parent checkout.`;
+					if (job.repo.snapshot) location += ` Verified baseline: ${baselineLabel(job.repo)}. Re-read current files before editing; the coordinator may have refreshed the candidate.`;
 					if (this.scope.rea && !restricted) location += " rea__ tools require absolute paths. Other REA operations: use the local rea CLI (--provider ghidra for native analysis).";
 					task.brief.content.push({ type: "text", text: location });
 					if (claude) task.prompt += `\n${location}`;
@@ -204,7 +209,7 @@ export class Worker {
 				let record: Journal;
 				if (fresh) {
 					const binding = await launch({ host, workspace, route, url, rea: this.scope.rea }, startup, restricted);
-					record = { binding, work: { id: job.id, source: this.workspace } };
+					record = { binding, work: { id: job.id, source: this.workspace, pinned: job.repo.snapshot ? true : undefined } };
 				} else {
 					record = previous!;
 					if (record.binding.host !== host || record.binding.workspace !== workspace) throw new Error("The original private Omnigent host or checkout changed");

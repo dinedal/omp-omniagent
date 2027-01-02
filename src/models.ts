@@ -45,7 +45,7 @@ function available({ levels }: Profile, ceiling?: Ceiling) {
 	return above < 0 ? levels : levels.slice(0, Math.max(1, above));
 }
 
-export const launchHelp = "Delegate with the task tool: tasks[].agent = omni-<name>[:effort]. Do not start nested omp or change the parent model. New workers see committed HEAD only; inline uncommitted plans and inputs in context or task. Use relative paths.";
+export const launchHelp = "Delegate with task: tasks[].agent = omni-<name>[:effort][@ref]. Do not start nested omp or change the parent model. Repository-relative paths only; Linux cannot see Mac integration paths. Default: committed HEAD. For a candidate call omni_snapshot({baseSha,snapshotPatch,treeSha}), then append @<ref> to each worker. Never paste patches.";
 
 export function workerHelp(agent: string) {
 	return `Change only ${agent}: write agent://${agent}/model with an agent kind + optional effort, or agent://${agent}/effort with a level. Applies on its next native turn; no prompt sent.`;

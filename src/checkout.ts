@@ -1,10 +1,18 @@
 import { constants } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { identity } from "./store";
 
-type Repo = { root: string; branch: string; base: string; scope: string };
+export interface Baseline {
+	baseSha: string;
+	headSha: string;
+	treeSha: string;
+	patchSha256?: string;
+	inputs: string;
+}
+export interface PreparedSnapshot { root: string; info: Baseline; pack?: Uint8Array; manifests: string[] }
+type Repo = { root: string; branch: string; base: string; scope: string; snapshot?: Baseline };
 type Change = { repo: Repo; dir: string; id: string };
 
 // In particular, don't inherit a caller's GIT_DIR, index, config, helpers or attributes.
@@ -17,9 +25,9 @@ const options = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
 	"-c", "core.untrackedCache=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-async function run(cwd: string, args: string[], input?: string, noMatch = false) {
+async function run(cwd: string, args: string[], input?: string | Uint8Array | number, noMatch = false) {
 	const proc = Bun.spawn(["/usr/bin/git", ...options, ...args], {
-		cwd, env, stdin: input ? Buffer.from(input) : "ignore", stdout: "pipe", stderr: "pipe",
+		cwd, env, stdin: typeof input === "string" ? Buffer.from(input) : input ?? "ignore", stdout: "pipe", stderr: "pipe",
 	});
 	const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).bytes(), new Response(proc.stderr).text()]);
 	if (code && !(noMatch && code === 1)) {
@@ -86,11 +94,119 @@ async function init(root: string, source: string, base: string, ...other: string
 	await fetchCommits(root, source, [base, ...other], true);
 }
 
-export async function createCheckout(repo: Repo, dir: string): Promise<void> {
+const patchArgs = ["diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv"];
+const packName = "baseline.pack";
+
+async function patchFile(root: string, name: string) {
+	try {
+		// Resolve the per-worktree gitdir, not .git (a file in linked checkouts).
+		// Reserve one namespace: this must not be a general Git metadata reader.
+		if (name.startsWith("git-dir:")) {
+			name = name.slice("git-dir:".length);
+			if (!name.startsWith("omp-omniagent/") || !name.endsWith(".patch")) throw new Error();
+			root = await realpath(await git(root, "rev-parse", "--absolute-git-dir"));
+		}
+		checkPath(name, ".");
+		const path = join(root, name);
+		if (await realpath(path) !== path) throw new Error();
+		const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			const stat = await file.stat();
+			if (!stat.isFile() || stat.nlink !== 1 || !stat.size) throw new Error();
+			return await file.readFile();
+		} finally { await file.close(); }
+	} catch {
+		throw new Error("snapshotPatch must be a nonempty regular file relative to the OMP Git root or git-dir:omp-omniagent/<id>/candidate.patch, without links, traversal or .git");
+	}
+}
+
+export async function prepareSnapshot(cwd: string, request: {
+	baseSha?: string; snapshotPatch?: string; patchSha256?: string; treeSha?: string;
+}): Promise<PreparedSnapshot> {
+	const repo = await repository(cwd);
+	if (request.baseSha === undefined && request.snapshotPatch === undefined) throw new Error("Supply baseSha or snapshotPatch");
+	if (request.patchSha256 !== undefined && request.snapshotPatch === undefined) throw new Error("patchSha256 needs snapshotPatch");
+	const baseSha = request.baseSha?.toLowerCase() ?? repo.base;
+	if (baseSha.length !== repo.base.length || !/^[0-9a-f]+$/.test(baseSha) ||
+		await git(repo.root, "cat-file", "-t", baseSha).catch(() => "") !== "commit") {
+		throw new Error("baseSha must be the full SHA of an available commit in this OMP repository. No worker launched.");
+	}
+	return temporary(async root => {
+		await init(root, repo.root, baseSha);
+		let headSha = baseSha, patchSha256: string | undefined, pack: Uint8Array | undefined;
+		if (request.snapshotPatch !== undefined) {
+			const patch = await patchFile(repo.root, request.snapshotPatch);
+			patchSha256 = new Bun.CryptoHasher("sha256").update(patch).digest("hex");
+			if (request.patchSha256 !== undefined && patchSha256 !== request.patchSha256.toLowerCase()) {
+				throw new Error("snapshotPatch does not match patchSha256. No worker launched.");
+			}
+			await git(root, "read-tree", baseSha);
+			try { await run(root, ["apply", "--cached", "--whitespace=nowarn", "-"], patch); }
+			catch { throw new Error("snapshotPatch does not apply cleanly to baseSha. No worker launched."); }
+			await review(root, baseSha, ".");
+			// git apply can relocate text hunks or ignore stale index lines. Require
+			// a byte-exact round trip, including both full blob IDs and binary data.
+			if (Buffer.compare(patch, await run(root, [...patchArgs, baseSha, "--"]))) {
+				throw new Error("snapshotPatch mismatch. Generate git diff --binary --full-index --no-renames <baseSha> with all additions staged.");
+			}
+			const tree = await git(root, "write-tree");
+			headSha = await git(root, "commit-tree", tree, "-p", baseSha, "-m", "Omni private baseline");
+			// Freeze only the additional objects once. Never publish this commit
+			// to the host repository or use a worker-controlled .git for export.
+			pack = await run(root, ["pack-objects", "--stdout", "--revs"], `${headSha}\n^${baseSha}\n`);
+		}
+		const treeSha = await git(root, "rev-parse", `${headSha}^{tree}`);
+		if (request.treeSha !== undefined && treeSha !== request.treeSha.toLowerCase()) {
+			throw new Error("Snapshot treeSha mismatch. Include all new files and dependencies. No worker launched.");
+		}
+		const inputs = await dependencyInputs(root, headSha);
+		return { root: repo.root, info: { baseSha, headSha, treeSha, patchSha256, inputs: inputs.key }, pack, manifests: inputs.names };
+	});
+}
+
+// Use the same manifest allowlist as a normal image build. The installer
+// gets just the selected blobs, not the source tree, patch or Mac environment.
+export function snapshotInputs(snapshot: PreparedSnapshot) {
+	const { info, pack } = snapshot;
+	return {
+		key: info.inputs, names: snapshot.manifests,
+		copyTo: (dir: string) => temporary(async root => {
+			await init(root, snapshot.root, info.baseSha);
+			if (pack) await run(root, ["index-pack", "--stdin", "--strict"], pack);
+			const inputs = await dependencyInputs(root, info.headSha);
+			if (inputs.key !== info.inputs) throw new Error("Snapshot dependencies changed");
+			await inputs.copyTo(dir);
+		}),
+	};
+}
+
+async function loadBaseline(root: string, repo: Repo, dir: string) {
+	await init(root, repo.root, repo.base);
+	const seed = repo.snapshot;
+	if (!seed) return repo.base;
+	if (seed.patchSha256) {
+		const file = await open(join(dir, packName), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+		try {
+			if (!(await file.stat()).isFile()) throw new Error("Unsafe baseline pack");
+			await run(root, ["index-pack", "--stdin", "--strict"], file.fd);
+		} finally { await file.close(); }
+	}
+	if (seed.baseSha !== repo.base || await git(root, "rev-parse", "--verify", `${seed.headSha}^{tree}`) !== seed.treeSha) {
+		throw new Error("Private snapshot baseline changed");
+	}
+	return seed.headSha;
+}
+
+export async function createCheckout(repo: Repo, dir: string, prepared?: PreparedSnapshot): Promise<void> {
 	const work = join(dir, "work");
 	await mkdir(work, { mode: 0o700 });
-	await init(work, repo.root, repo.base);
-	await git(work, "checkout", "-q", "-b", "omnigent", repo.base);
+	if (prepared?.pack) await writeFile(join(dir, packName), prepared.pack, { mode: 0o600, flag: "wx" });
+	const head = await loadBaseline(work, repo, dir);
+	await git(work, "checkout", "-q", "-b", "omnigent", head);
+	if (repo.snapshot) {
+		await git(work, "diff-index", "--quiet", "--no-ext-diff", head, "--");
+		if (await git(work, "write-tree") !== repo.snapshot.treeSha) throw new Error("Private checkout did not match the snapshot tree");
+	}
 	// A dirty host may have replaced a committed symlink with the caller's directory.
 	if (repo.scope !== ".") {
 		checkPath(repo.scope, ".");
@@ -213,11 +329,11 @@ async function snapshot(root: string, work: string, base: string) {
 
 export async function capture(repo: Repo, dir: string): Promise<string[]> {
 	return temporary(async root => {
-		await init(root, repo.root, repo.base);
-		await git(root, "read-tree", repo.base);
-		await snapshot(root, resolve(dir, "work"), repo.base);
-		const paths = await review(root, repo.base, repo.scope);
-		const patch = await run(root, ["diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", repo.base, "--"]);
+		const head = await loadBaseline(root, repo, dir);
+		await git(root, "read-tree", head);
+		await snapshot(root, resolve(dir, "work"), head);
+		const paths = await review(root, head, repo.scope);
+		const patch = await run(root, [...patchArgs, head, "--"]);
 		await writeFile(join(dir, "changes.patch"), patch, { mode: 0o600 });
 		return paths;
 	});
@@ -251,6 +367,12 @@ export async function integrate(changes: Change[], verify: (projectRoot: string,
 	if (changes.some(c => c.repo.root !== root || c.repo.branch !== branch)) throw new Error("Different worker integration targets");
 	signal.throwIfAborted();
 	const start = await clean(repo);
+	if (changes.some(c => c.repo.snapshot)) {
+		const tree = await git(root, "rev-parse", `${start}^{tree}`);
+		if (changes.some(c => c.repo.snapshot && c.repo.snapshot.treeSha !== tree)) {
+			throw new Error("Integration target differs from the pinned tree. Apply the worker-only patch to the matching candidate instead.");
+		}
+	}
 	return temporary(async candidate => {
 		const bases = new Set(changes.map(c => c.repo.base));
 		bases.delete(start);
@@ -274,7 +396,7 @@ export async function integrate(changes: Change[], verify: (projectRoot: string,
 		await git(candidate, "update-ref", "HEAD", tip);
 		// Tests can even replace their own .git. Publish only the pre-test commit from the untouched repository.
 		await temporary(async dir => {
-			await createCheckout({ ...repo, root: candidate, base: tip, scope: "." }, dir);
+			await createCheckout({ branch, root: candidate, base: tip, scope: "." }, dir);
 			signal.throwIfAborted();
 			await verify(join(dir, "work"), signal);
 		});

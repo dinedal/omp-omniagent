@@ -40,14 +40,19 @@ function entry(root: string, project: string, id: string): Entry {
 			(j.harness !== "claude-native" && j.harness !== "antigravity-native")) throw new Error("Invalid job");
 	}
 	if (job && origin && (job.record.harness !== origin.record.harness || job.record.repo.base !== origin.record.repo.base ||
-		job.record.owner !== origin.record.owner)) throw new Error("Job changed identity");
+		job.record.repo.snapshot?.headSha !== origin.record.repo.snapshot?.headSha || job.record.owner !== origin.record.owner)) throw new Error("Job changed identity");
 	return { job: job?.record, origin: origin?.record, updated: Math.max(stat.mtimeMs, job?.updated ?? 0, origin?.updated ?? 0) };
 }
 
 // An empty patch is insufficient: ignored files, stashes, staged-only work and
 // edits made after capture all count. Never run Git with a worker's config.
-async function pristine({ dir, harness }: Job) {
+async function pristine({ dir, harness, repo }: Job) {
 	const allowed = ["origin.json", "job.json", "work", "attachments", "changes.patch"];
+	if (repo.snapshot?.patchSha256) {
+		const pack = lstatSync(join(dir, "baseline.pack"), { throwIfNoEntry: false });
+		if (!pack?.isFile() || pack.nlink !== 1 || pack.uid !== process.getuid?.()) return false;
+		allowed.push("baseline.pack");
+	}
 	if (harness === "claude-native" && hasCheckpoint(dir)) allowed.push(checkpointName);
 	if (readdirSync(dir).some(n => !allowed.includes(n))) return false;
 	const patch = lstatSync(join(dir, "changes.patch"), { throwIfNoEntry: false });

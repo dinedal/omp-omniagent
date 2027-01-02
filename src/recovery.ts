@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { dashboard, snapshot, trustedWorkspace } from "./api";
 import { hasCheckpoint, workerVMs } from "./container";
-import { allowFollowUp, retainedWorker } from "./jobs";
+import { allowFollowUp, refreshJob, retainedWorker, type Job } from "./jobs";
+import type { PreparedSnapshot } from "./checkout";
 import { assertOwner, idle } from "./native";
 import { nativeEnv, omnigentPython } from "./pickers";
 import { stateRoot, type Journal } from "./store";
@@ -59,20 +60,45 @@ export async function inspectRetained(cwd: string, book: Transcripts, agent: str
 	return lines.join("\n");
 }
 
-export async function resumeWorker(cwd: string, book: Transcripts, name: string, signal: AbortSignal) {
+function latest(book: Transcripts, name: string) {
 	trustedWorkspace();
 	const target = book.latest(name);
 	if (!target?.key || book.latest(target.agent)?.work !== target.work) throw new Error("Select the latest recorded worker in this OMP session by name or work ID");
+	return { ...target, key: target.key };
+}
+
+async function stoppedClaude(job: Job) {
+	const vm = (await workerVMs(realpathSync(stateRoot()))).get(job.id);
+	return vm ? vm.owned && vm.state === "stopped" && vm.work === join(job.dir, "work") : hasCheckpoint(job.dir);
+}
+
+export async function refreshWorker(cwd: string, book: Transcripts, name: string, prepared: PreparedSnapshot, signal: AbortSignal) {
+	const target = latest(book, name);
+	if (target.status !== "completed") throw new Error("Wait for a completed worker before refreshing its baseline");
+	const result = await refreshJob(cwd, target, prepared, async (job, journal) => {
+		signal.throwIfAborted();
+		if (job.harness === "claude-native") {
+			if (!await stoppedClaude(job)) throw new Error("Cannot confirm the original stopped Claude worker or checkpoint");
+		} else {
+			const state = await agyState(journal, signal);
+			if (!idle(state) || state.runner_online) throw new Error("Cannot confirm a stopped, idle AGY worker");
+		}
+		signal.throwIfAborted();
+	});
+	const { baseSha, headSha, treeSha, patchSha256 } = prepared.info;
+	return { ...result, agent: target.agent, baseSha, headSha, treeSha, patchSha256, next: `Send one new correction via write agent://${target.agent}. No prompt sent.` };
+}
+
+export async function resumeWorker(cwd: string, book: Transcripts, name: string, signal: AbortSignal) {
+	const target = latest(book, name);
 	const { agent, work, key } = target;
 	await allowFollowUp(cwd, target, key, async (job, journal) => {
 		signal.throwIfAborted();
 		if (job.harness === "claude-native") {
 			// Never start or stop a VM just to inspect it. prepare() rechecks
 			// the saved conversation and idle state inside the guest on wake.
-			const vm = (await workerVMs(realpathSync(stateRoot()))).get(work);
 			const external = journal.cancelled?.external ?? journal.last?.external;
-			const retained = vm ? vm.owned && vm.state === "stopped" && vm.work === join(job.dir, "work") : hasCheckpoint(job.dir);
-			if (!retained || !external) {
+			if (!external || !await stoppedClaude(job)) {
 				throw new Error("Cannot confirm the original stopped Claude container or checkpoint and native conversation. No prompt sent.");
 			}
 			signal.throwIfAborted();

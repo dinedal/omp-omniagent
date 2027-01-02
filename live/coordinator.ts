@@ -159,11 +159,66 @@ function parallel(messages: Message[]) {
 	return call("write", { path: `agent://${threaded[writes].name}`, content: "No tools. Reply SECOND followed by the exact code you remember." });
 }
 
+function pinned(messages: Message[]) {
+	const request = messages.map(text).join("\n").match(/Pin ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{40}) (\d+)/);
+	assert.ok(request, "Run live/snapshot.ts");
+	const [, baseSha, first, next, count] = request;
+	const results = messages.filter(m => m.role === "toolResult");
+	const last = results.at(-1);
+	if (!last) return call("omni_snapshot", { baseSha: "f".repeat(40) });
+	if (results.length === 1) {
+		assert.match(text(last), /baseSha must be/);
+		return call("omni_snapshot", { baseSha, snapshotPatch: "git-dir:omp-omniagent/smoke/one.patch", treeSha: next });
+	}
+	if (results.length === 2) {
+		assert.match(text(last), /treeSha mismatch/);
+		return call("task", { context: "Reject before starting", tasks: [{ name: "Invalid", agent: "omni-haiku@badref",
+			task: "This must never run", solutionSpace: "No work" }] });
+	}
+	if (results.length === 3) {
+		assert.match(text(last), /Unknown or expired snapshot ref/);
+		return call("omni_snapshot", { baseSha });
+	}
+	if (last.isError || last.toolName === "wait" && /— (failed|cancelled)/.test(text(last))) throw new Error(text(last));
+	const refs = results.slice(3).filter(m => m.toolName === "omni_snapshot").map(m => JSON.parse(text(m).split("\n")[0]).ref as string);
+	if (refs.length === 1) return call("omni_snapshot", { baseSha, snapshotPatch: "git-dir:omp-omniagent/smoke/one.patch", treeSha: first });
+	if (refs.length === 2) return call("omni_snapshot", { baseSha, snapshotPatch: "git-dir:omp-omniagent/smoke/two.patch", treeSha: next });
+	const [pin, seeded, refreshed] = refs;
+	if (last.toolName === "omni_snapshot") return call("omni_image", { action: "build", ref: seeded });
+	if (last.toolName === "omni_image") return call("task", {
+		context: "Use only the native file reader or editor. No commands or delegation.",
+		tasks: Array.from({ length: Number(count) }, (_, i) => ({
+			name: i === 0 ? "Author" : i === 1 ? "BaseOnly" : `Lane${String.fromCharCode(63 + i)}`,
+			agent: i === 1 ? `omni-haiku@${pin}` : `omni-haiku:low@${seeded}`,
+			solutionSpace: "Copy one eight-character token.",
+			task: i === 0 ? "Read lib/dependency.txt. Remember its token. Create authored.txt with just that token, then report it." :
+				`Read ${i === 1 ? "base.txt" : "lib/dependency.txt"} and report its token. No edits.`,
+		})), wake: "all",
+	});
+	if (last.toolName === "task" || last.toolName === "write" ||
+		last.toolName === "wait" && /## Still Running|No reply within/.test(text(last))) return call("wait");
+	const views = results.filter(m => m.toolName === "omni_transcript").length;
+	if (last.toolName === "wait") return call("omni_transcript", { agent: views < 2 ? "Author" : "Resolver" });
+	if (last.toolName === "omni_refresh") return call("write", { path: "agent://Author",
+		content: "The candidate is refreshed. Read lib/dependency.txt again. Create corrected.txt with its NEW token, then report both the original token you remember and the new one. No other edits." });
+	assert.match(text(last), /· completed ·/);
+	if (views === 1) {
+		assert.match(text(last), /workerPatch=/);
+		return call("omni_refresh", { agent: "Author", ref: refreshed });
+	}
+	if (views === 2) return call("task", {
+		context: "Inspect the new candidate. No edits or commands.",
+		tasks: [{ name: "Resolver", agent: `omni-haiku@${refreshed}`, solutionSpace: "Read one token.",
+			task: "Use the native file reader on lib/dependency.txt. Report its exact token." }],
+	});
+	return { text: "Finished snapshot checks" };
+}
+
 // Test-only coordinator. Runs the host's real task and wait tools, with no model calls for planning or titles.
 export default function coordinator(pi: ExtensionAPI) {
 	pi.registerProvider("coord", {
 		api: "coord-workflow", baseUrl: "http://127.0.0.1", apiKey: "local-workflow",
-		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt", "parallel"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
+		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt", "parallel", "snapshot"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
 			contextWindow: 128_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
 		streamSimple(model, context, options = {}) {
 			return streamStep(model, options.signal, async () => {
@@ -176,6 +231,7 @@ export default function coordinator(pi: ExtensionAPI) {
 				if (model.id === "blocked") return blocked(context.messages);
 				if (model.id === "interrupt") return interrupt(context.messages);
 				if (model.id === "parallel") return parallel(context.messages);
+				if (model.id === "snapshot") return pinned(context.messages);
 				if (model.id === "batch") {
 					const reopen = context.messages.findLastIndex(m => m.role === "user" && text(m).includes("Inspect retained activity"));
 					if (reopen !== -1) {

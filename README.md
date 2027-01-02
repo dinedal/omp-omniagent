@@ -26,7 +26,7 @@ Ask your usual OMP model:
 
 Use `omni-agy` for Gemini Neon Medium, `omni-claude` for Opus 5.6 Medium, or `omni-auto` to choose Claude **before dispatch** only when Gemini quota is confirmed exhausted. No submitted work is retried. The defaults are offered only when their target models exist. `/omni <model>` changes the current session's model; it does **not** delegate.
 
-For an orchestrator, `omni_transcript({})` lists installed roles and a launch example. Put the role and effort together in `tasks[].agent`, e.g. `omni-carbon:high`, not in separate model or effort fields. Use the task tool and `wait`, not a nested `omp -p`. A fresh worker sees **committed HEAD only**. Use relative paths and paste the relevant contents of untracked plans or uncommitted edits into `context` or `task`.
+For an orchestrator, `omni_transcript({})` lists installed roles and a launch example. Put the role and effort together in `tasks[].agent`, e.g. `omni-carbon:high`, not in separate model or effort fields. Use the task tool and `wait`, not a nested `omp -p`. A fresh worker sees **committed HEAD by default**. Use repository-relative paths. A Linux worker cannot see a Mac integration checkout.
 
 **Parallel work:** give each task a unique `name`. To continue with the same worker, wait for its result, check `omni_transcript({agent:"Writer"})`, then write to `agent://Writer`. Don't launch another task with the same role. If an older session lists a name twice, inspect each run by its work ID and match it to `history://Writer?detail=full` before sending a follow-up.
 
@@ -48,6 +48,33 @@ If a follow-up shows **interrupted · no prompt sent**, startup failed before di
 - **Observe:** `/omni status`, `/omni transcript Writer`, `/omni usage`. The orchestrator can call `omni_transcript` or read `history://Writer?detail=full`. To change a worker between turns, have OMP write `omni-sonnet:high` to `agent://Writer/model` or `medium` to `agent://Writer/effort`, then send the follow-up to `agent://Writer`.
 - **Review first:** `/omni policy manual` before delegating, then `/omni diff <work-id>` and `/omni merge <work-id>`. The default `verified` policy can merge automatically after checks. `/omni scope <dir>` narrows the writable project path for Claude. The rest of the committed repository is readable and outbound internet is allowed. `/omni image build` prepares project dependencies, distinct from `/omni setup`.
 - **Disk usage:** After a successful Claude turn with no pending patch, OMP saves the guest home (including the native conversation) privately and deletes that worker’s VM disk. Follow-ups restore it automatically. `/omni status` shows saved checkpoints. Interrupted or unconfirmed turns, pending changes and failed or oversized checkpoints (over 64 MiB compressed) keep the original disk. Use `/omni gc --dry-run` to preview existing work across projects. Automatic GC still requires a pristine checkout, no live owner and seven days of inactivity. Avoid global container pruning: stopped VMs may contain the only copy of an interrupted session.
+
+## Delegate a pinned candidate
+
+Call `omni_snapshot({baseSha:"<full local commit SHA>"})` to pin a commit. To include edits and new files, supply `snapshotPatch` too. A plain path is relative to **the Git root where OMP runs**, not a separate integration checkout. For no working-tree changes, use the private `git-dir:` form below. It also works when `.git` is a file.
+
+From the OMP project, set `candidate` to the coordinator's checkout and `base` to the shared commit SHA. Use an explicit list of changed, deleted and new paths, including dependencies. Don't include secrets. This uses a temporary index, not either checkout's real index.
+
+```sh
+gitdir=$(git rev-parse --absolute-git-dir)
+mkdir -p "$gitdir/omp-omniagent"
+scratch=$(mktemp -d "$gitdir/omp-omniagent/run.XXXXXXXX")
+(
+  set -e
+  export GIT_INDEX_FILE="$scratch/index"
+  git -C "$candidate" read-tree "$base"
+  git -C "$candidate" add -A -- src tests requirements.txt
+  git -C "$candidate" diff --cached --binary --full-index --no-renames --no-ext-diff --no-textconv "$base" -- >"$scratch/candidate.patch"
+  git -C "$candidate" write-tree
+  printf 'git-dir:omp-omniagent/%s/candidate.patch\n' "${scratch##*/}"
+)
+```
+
+1. Call `omni_snapshot({baseSha, snapshotPatch, treeSha})` with the printed path and tree SHA. `treeSha` and `patchSha256` are optional integrity checks. With just a patch, the base is HEAD at registration. For an empty diff use `baseSha` alone. Missing commits, unsafe paths, noncanonical diffs and mismatches fail before launch. After success remove only this scratch directory (`rm -r -- "$scratch"`). The returned ref is frozen for this OMP session.
+2. If Claude needs packages preinstalled, call `omni_image({action:"build", ref})`. This uses only the snapshot's root dependency manifests and selects the image for matching snapshots, not ordinary HEAD tasks.
+3. Use `tasks[].agent = "omni-claude:medium@<ref>"` or `"omni-agy@<ref>"`. Never put patch text or a host checkout path in the task. Each worker starts with a verified clean private tree. A patched tree has a private `headSha` on top of `baseSha`; `treeSha` identifies the exact files.
+4. Wait, then call `omni_transcript({agent:"Writer"})` for the baseline and `workerPatch` path. Pinned work never auto-merges. On the coordinator, review and run `git -C "$candidate" apply --check "$workerPatch"` then `git -C "$candidate" apply "$workerPatch"` against the matching candidate. Only worker changes are exported, including edits to supplied files. No patch means no changes.
+5. To correct the result, register the updated candidate, call `omni_refresh({agent:"Writer", ref})` after completion, then send **one new instruction** to `agent://Writer`. Refresh archives the previous checkout and export, keeps the native conversation and sends no prompt. For a fresh resolver (or a different Claude image), start a new named task with `@<ref>`. When finished, `/omni discard <work-id>` removes that worker and its archives.
 
 For other controls run `/omni help`. To update, repeat `omp plugin install github:dinedal/omp-omniagent` and restart OMP. If the required Claude image changed, run `/omni setup` again. `omp plugin uninstall omp-omniagent` removes the plugin, not your retained work or container images.
 

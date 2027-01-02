@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { capture, createCheckout, dependencyInputs, integrate, repository } from "../src/checkout";
+import { capture, createCheckout, dependencyInputs, integrate, prepareSnapshot, repository } from "../src/checkout";
 
 const fixtures: string[] = [];
 afterEach(() => {
@@ -77,6 +77,129 @@ test("requires a committed, named Git branch and isolates the pinned tree from s
 	const alias = mkdtempSync(join(root, "..", "alias-"));
 	await expect(createCheckout({ ...repo, scope: "link" }, alias)).rejects.toThrow(/scope/);
 });
+
+test("pin a non-HEAD commit and freeze an exact binary snapshot; export only worker edits even if its .git is gone", async () => {
+	const root = fixture();
+	const baseSha = git(root, "rev-parse", "HEAD");
+	writeFileSync(join(root, "src/a"), "seed\n");
+	writeFileSync(join(root, "src/new"), "supplied\n");
+	writeFileSync(join(root, "requirements.txt"), "example==1\n");
+	writeFileSync(join(root, "bin"), Buffer.from([0, 255, 41]));
+	chmodSync(join(root, "bin"), 0o755);
+	rmSync(join(root, "b"));
+	git(root, "add", "-A");
+	const treeSha = git(root, "write-tree");
+	const patch = git(root, "diff", "--cached", "--binary", "--full-index", "--no-renames", baseSha) + "\n";
+	writeFileSync(join(root, "candidate.patch"), patch);
+	git(root, "commit", "-qm", "candidate");
+	commit(root, "src/a", "unrelated tip\n");
+	writeFileSync(join(root, "dirty"), "local only");
+	const before = git(root, "status", "--porcelain");
+	const pin = await prepareSnapshot(root, { baseSha });
+	const seed = await prepareSnapshot(join(root, "src"), { baseSha, snapshotPatch: "candidate.patch", treeSha });
+	expect(seed.info.patchSha256).toBe(new Bun.CryptoHasher("sha256").update(patch).digest("hex"));
+	expect(seed.info.inputs).not.toBe(pin.info.inputs);
+	writeFileSync(join(root, "candidate.patch"), "changed after registration");
+	for (const snapshot of [pin, seed, seed]) {
+		const repo = { ...await repository(root), base: baseSha, snapshot: snapshot.info };
+		const dir = mkdtempSync(join(root, "..", "snapshot-"));
+		await createCheckout(repo, dir, snapshot);
+		const work = join(dir, "work");
+		expect(git(work, "rev-parse", "HEAD")).toBe(snapshot.info.headSha);
+		expect(git(work, "status", "--porcelain")).toBe("");
+		expect(existsSync(join(work, "candidate.patch")) || existsSync(join(work, "dirty"))).toBe(false);
+		if (snapshot === pin) {
+			expect(git(work, "rev-parse", "HEAD")).toBe(baseSha);
+			expect(existsSync(join(work, "src/new"))).toBe(false);
+			continue;
+		}
+		expect(git(work, "rev-parse", "HEAD^{tree}")).toBe(treeSha);
+		expect(git(work, "rev-parse", "HEAD^")).toBe(baseSha);
+		expect(readFileSync(join(work, "bin"))).toEqual(Buffer.from([0, 255, 41]));
+		expect(readFileSync(join(work, "requirements.txt"), "utf8")).toBe("example==1\n");
+		expect(existsSync(join(work, "b"))).toBe(false);
+		expect(await capture(repo, dir)).toEqual([]);
+		commit(work, "src/new", "authored\n");
+		writeFileSync(join(work, "addition"), "worker only\n");
+		rmSync(join(work, ".git"), { recursive: true });
+		expect(await capture(repo, dir)).toEqual(["addition", "src/new"]);
+		const delta = readFileSync(join(dir, "changes.patch"), "utf8");
+		expect(delta).toContain("-supplied\n+authored");
+		expect(delta).toContain("+worker only");
+		expect(delta).not.toMatch(/requirements\.txt|src\/a|GIT binary patch/);
+	}
+	expect(git(root, "status", "--porcelain")).toBe(before);
+	expect(git(root, "rev-parse", "HEAD")).not.toBe(baseSha);
+}, 20000);
+
+test("stage privately in the OMP checkout's own Git directory, including linked worktrees, then delete the input before launch", async () => {
+	const root = fixture();
+	const candidate = join(root, "..", "candidate");
+	git(root, "worktree", "add", "-q", "-b", "candidate", candidate);
+	writeFileSync(join(candidate, "src/new"), "dependency\n");
+	git(candidate, "add", "src/new");
+	const patch = git(candidate, "diff", "--cached", "--binary", "--full-index", "--no-renames", "HEAD") + "\n";
+	const treeSha = git(candidate, "write-tree");
+	const snapshotPatch = "git-dir:omp-omniagent/run/candidate.patch";
+	for (const from of [root, candidate]) {
+		const gitdir = git(from, "rev-parse", "--absolute-git-dir");
+		const scratch = join(gitdir, "omp-omniagent/run");
+		const status = git(from, "status", "--porcelain");
+		mkdirSync(scratch, { recursive: true, mode: 0o700 });
+		writeFileSync(join(scratch, "candidate.patch"), patch);
+		const seed = await prepareSnapshot(join(from, "src"), { snapshotPatch, treeSha });
+		rmSync(scratch, { recursive: true });
+		const dir = mkdtempSync(join(root, "..", "job-"));
+		const repo = { ...await repository(from), snapshot: seed.info };
+		await createCheckout(repo, dir, seed);
+		const work = join(dir, "work");
+		expect(readFileSync(join(work, "src/new"), "utf8")).toBe("dependency\n");
+		expect(existsSync(join(work, ".git/omp-omniagent"))).toBe(false);
+		writeFileSync(join(work, "result"), "worker\n");
+		expect(await capture(repo, dir)).toEqual(["result"]);
+		git(candidate, "apply", "--check", join(dir, "changes.patch"));
+		expect(git(from, "status", "--porcelain")).toBe(status);
+	}
+	const metadata = git(root, "rev-parse", "--absolute-git-dir");
+	writeFileSync(join(metadata, "elsewhere.patch"), patch);
+	symlinkSync(metadata, join(metadata, "omp-omniagent/linked"));
+	for (const path of ["elsewhere.patch", "omp-omniagent/../elsewhere.patch", "omp-omniagent/linked/elsewhere.patch"]) {
+		await expect(prepareSnapshot(root, { snapshotPatch: `git-dir:${path}` })).rejects.toThrow(/snapshotPatch/);
+	}
+}, 15000);
+
+test("reject missing bases, noncanonical or wrong snapshot bytes, mismatched trees and unsafe input files before launch", async () => {
+	const root = fixture();
+	const baseSha = git(root, "rev-parse", "HEAD");
+	const snapshotPatch = "candidate.patch";
+	const prepare = (opts = {}) => prepareSnapshot(root, { baseSha, snapshotPatch, ...opts });
+	await expect(prepareSnapshot(root, {})).rejects.toThrow(/baseSha|snapshotPatch/);
+	for (const invalid of ["main", "HEAD", "--help", baseSha.slice(0, 8), "f".repeat(40), git(root, "rev-parse", "HEAD:b")]) {
+		await expect(prepareSnapshot(root, { baseSha: invalid })).rejects.toThrow(/baseSha/);
+	}
+	await expect(prepare()).rejects.toThrow(/snapshotPatch/);
+	symlinkSync("src/a", join(root, snapshotPatch));
+	for (const path of [snapshotPatch, "../private", join(root, "b"), ".git/config"]) {
+		await expect(prepare({ snapshotPatch: path })).rejects.toThrow(/snapshotPatch/);
+	}
+	rmSync(join(root, snapshotPatch));
+	writeFileSync(join(root, "src/a"), "updated\n");
+	const raw = git(root, "diff", "--binary", "--full-index", "--no-renames") + "\n";
+	writeFileSync(join(root, snapshotPatch), raw);
+	await expect(prepare({ patchSha256: "a".repeat(64) })).rejects.toThrow(/patchSha256/);
+	await expect(prepare({ treeSha: baseSha })).rejects.toThrow(/treeSha/);
+	for (const patch of ["", "not a patch", raw.replace("+updated", "+tampered"), raw.replace(/index [a-f0-9]+/, `index ${"f".repeat(40)}`)]) {
+		writeFileSync(join(root, snapshotPatch), patch);
+		await expect(prepare()).rejects.toThrow(/snapshotPatch/);
+	}
+	writeFileSync(join(root, snapshotPatch), raw);
+	commit(root, "src/a", "wrong baseline\n");
+	await expect(prepare({ baseSha: git(root, "rev-parse", "HEAD") })).rejects.toThrow(/snapshotPatch/);
+	symlinkSync("../private", join(root, "escape"));
+	git(root, "add", "escape");
+	writeFileSync(join(root, snapshotPatch), git(root, "diff", "--cached", "--binary", "--full-index", "--no-renames") + "\n");
+	await expect(prepare({ baseSha: git(root, "rev-parse", "HEAD") })).rejects.toThrow(/symlink/);
+}, 20000);
 
 test("project image inputs use committed root manifests, not dirty files, config, or symlinks", async () => {
 	const root = fixture();
