@@ -46,6 +46,7 @@ const child = Bun.spawn(["omp", ...flags, "--mode", "rpc-ui", "--model", "omnige
 });
 const stderr = new Response(child.stderr).text();
 let index = 0;
+let notified = false;
 function next() {
 	child.stdin.write(JSON.stringify({ type: "prompt", id: String(index), message: `/omni ${commands[index][0]}` }) + "\n");
 	child.stdin.flush();
@@ -65,9 +66,15 @@ try {
 			const frame = JSON.parse(line);
 			if (frame.type === "ready") next();
 			if (frame.type === "response") assert.ok(frame.success, frame.error);
-			if (frame.type === "prompt_result" && frame.status === "error") throw new Error(frame.error.message);
 			if (frame.type === "extension_ui_request" && frame.method === "notify") {
 				assert.match(frame.message, commands[index][1], `${commands[index][0]}: ${frame.message}`);
+				notified = true;
+			}
+			// A notification can precede even the command acknowledgement.
+			if (frame.type === "prompt_result" && frame.id === String(index)) {
+				assert.equal(frame.status, "completed", frame.error?.message);
+				assert.ok(notified, `No notification for ${commands[index][0]}`);
+				notified = false;
 				if (++index === commands.length) break frames;
 				next();
 			}

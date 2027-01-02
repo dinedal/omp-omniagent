@@ -1,5 +1,6 @@
 import type { Context, Message, SimpleStreamOptions, Tool, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { identity } from "./store";
+import { snapshotMarker } from "./dispatch";
 import { coordination, type Result } from "./bridge";
 
 // OMP 19.8 also uses forks for predictions, titles, etc. Only accept
@@ -45,6 +46,7 @@ function handoff(context: Context, end: number) {
 
 export interface Assignment {
 	key: string;
+	snapshotRef?: string;
 	prompt: string;
 	brief: Result;
 	guidance: string;
@@ -122,5 +124,5 @@ export function assignment(context: Context, fresh: boolean, kind: ReturnType<ty
 		structured ? "Return the result through omp__yield using its current schema. After success, stop." : "",
 	].filter(Boolean).join("\n");
 	const brief: Result = { content: [{ type: "text", text: `${intro}\n${instructions}\n\nCurrent OMP assignment:\n${task}` }, ...attachments], isError: false };
-	return { key, prompt: `${intro}\n${text}`, brief, guidance };
+	return { key, snapshotRef: snapshotMarker(original), prompt: `${intro}\n${text}`, brief, guidance };
 }

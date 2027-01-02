@@ -197,14 +197,18 @@ export async function refreshJob(cwd: string, target: Target, prepared: Prepared
 	return locked(repo.root, async () => {
 		const { job, journal } = retained(repo, cwd, target, true);
 		repo.scope = approved(repo, settings(repo.root).scope);
-		if (!job.repo.snapshot || job.repo.branch !== repo.branch || job.repo.scope !== repo.scope ||
-			journal.pending || !journal.last?.external) throw new Error("Refresh requires a completed pinned worker on the same branch and scope, with confirmed dispatch");
+		if (job.repo.branch !== repo.branch || job.repo.scope !== repo.scope ||
+			journal.pending || !journal.last?.external) throw new Error("Refresh requires a completed worker on the same branch and scope, with confirmed dispatch");
+		if (!job.repo.snapshot && (!job.agent || job.stage !== "idle" || job.files.length || job.batch)) {
+			throw new Error("Only an idle unpinned worker with no pending changes or batch can be pinned. Review the existing work first.");
+		}
 		if (job.harness === "claude-native" && (await projectImage(repo)).name !== job.image?.name) {
 			throw new Error("Snapshot requires a different Claude image. Launch a fresh resolver with the new ref.");
 		}
 		const stage = mkdtempSync(join(job.dir, ".refresh-"));
 		const archive = join(job.dir, `previous-${randomUUID()}`);
-		const next: Job = { ...job, repo, stage: "idle", files: [], archived: true, reason: undefined, batch: undefined };
+		const next: Job = { ...job, repo, policy: job.policy === "verified" ? "manual" : job.policy,
+			stage: "idle", files: [], archived: true, reason: undefined, batch: undefined };
 		try {
 			await createCheckout(repo, stage, prepared);
 			await confirm(job, journal);
@@ -222,13 +226,17 @@ export async function refreshJob(cwd: string, target: Target, prepared: Prepared
 				for (const file of ["work", "baseline.pack", "origin.json", "changes.patch"]) move(job.dir, archive, file);
 				for (const file of ["work", "baseline.pack"]) move(stage, job.dir, file);
 				savePrivate(join(job.dir, "origin.json"), next);
+				// The journal must forbid fallback to HEAD even if cleanup later
+				// removes this checkout. A crash before save(next) stays refreshing.
+				if (!journal.work!.pinned) savePrivate(job.owner, { ...journal, work: { ...journal.work, pinned: true } });
 				save(next);
 			} catch (error) {
 				for (const [from, to] of moved.reverse()) renameSync(from, to);
+				if (!journal.work!.pinned) savePrivate(job.owner, journal);
 				save(job);
 				throw error;
 			}
-			return { work: job.id, archive };
+			return { work: job.id, archive, baseline: baselineLabel(repo) };
 		} finally { rmSync(stage, { recursive: true, force: true }); }
 	});
 }
@@ -346,7 +354,7 @@ export async function finishJob(job: Job, signal: AbortSignal, readOnly = false,
 
 export function baselineLabel(repo: Repo) {
 	const seed = repo.snapshot;
-	return seed ? `baseSha=${seed.baseSha} · treeSha=${seed.treeSha} · headSha=${seed.headSha}${seed.patchSha256 ? ` · patchSha256=${seed.patchSha256}` : ""}` :
+	return seed ? `baseSha=${seed.baseSha} · treeSha=${seed.treeSha} · headSha=${seed.headSha}${seed.patchSha256 ? ` · patchSha256=${seed.patchSha256}` : ""}${seed.ref ? ` · ref=${seed.ref}` : ""}` :
 		`${repo.branch}@${repo.base.slice(0, 10)}`;
 }
 
@@ -355,7 +363,7 @@ export async function snapshotReport(cwd: string, target: Target) {
 	if (!job?.repo.snapshot || (job.agent ?? "Main") !== target.agent) return;
 	const delta = ["ready", "checks-failed", "blocked"].includes(job.stage) && job.files.length ?
 		`workerPatch=${join(job.dir, "changes.patch")} · ${job.files.length} files (worker changes only, coordinator path)` :
-		job.stage === "idle" ? "No worker changes." : "No completed worker patch.";
+		job.stage === "idle" ? "No worker changes." : "No completed worker patch for this turn.";
 	return `Pinned baseline · ${baselineLabel(job.repo)}\n${delta}`;
 }
 

@@ -146,14 +146,22 @@ async function state(id: string, expected?: WorkerVM) {
 }
 
 export async function stopContainer(id: string, remove = false, expected?: WorkerVM) {
-	const status = (await state(id, expected))?.status.state;
-	if (!status) return;
-	try {
-		if (status !== "stopped") await run(cli, ["stop", "-t", "2", name(id)], { timeout: 20_000 });
-		if (remove) await run(cli, ["delete", name(id)], { timeout: 20_000 });
-	} catch (error) {
-		// A --rm guest can disappear between inspection and stop/delete.
-		if (await state(id)) throw error;
+	const before = await state(id, expected);
+	if (!before) return;
+	if (before.status.state !== "stopped") {
+		try { await run(cli, ["stop", "-t", "2", name(id)], { timeout: 20_000 }); }
+		catch (error) {
+			// Apple Container can report failure after the guest has stopped.
+			// Only accept a confirmed stop of this exact VM, never a replacement.
+			const after = await state(id);
+			if (!after) return;
+			if (after.status.state !== "stopped" || after.configuration.creationDate !== before.configuration.creationDate ||
+				workspace(after) !== workspace(before)) throw error;
+		}
+	}
+	if (remove) {
+		try { await run(cli, ["delete", name(id)], { timeout: 20_000 }); }
+		catch (error) { if (await state(id)) throw error; }
 	}
 }
 

@@ -159,6 +159,62 @@ function parallel(messages: Message[]) {
 	return call("write", { path: `agent://${threaded[writes].name}`, content: "No tools. Reply SECOND followed by the exact code you remember." });
 }
 
+function dispatch(messages: Message[]) {
+	const base = messages.map(text).join("\n").match(/Dispatch ([a-f0-9]{40})/)?.[1];
+	assert.ok(base);
+	const results = messages.filter(m => m.role === "toolResult");
+	const last = results.at(-1);
+	const shell = (command: string) => call("bash", { i: "Checking worker checkout", command });
+	if (!last) return shell(`omni_snapshot --baseSha ${base}`);
+	if (last.toolName === "bash" && last.isError) throw new Error(text(last));
+	const receipt = (index: number) => JSON.parse(text(results[index]).split("\n")[0]);
+	const pin = receipt(0);
+	if (results.length === 1) {
+		assert.match(text(last), /Skip omni_image/);
+		return shell(`omni_snapshot --baseSha ${base} --snapshotPatch seed.patch`);
+	}
+	const seed = receipt(1);
+	const read = "Use only your native reader to read base.txt. Report its exact token. No commands or edits.";
+	const item = (name: string, task = read, agent = "omni-haiku") => ({ name, task, agent, solutionSpace: "One file read." });
+	const contract = (tree: string) => `Before editing, verify \`git rev-parse HEAD\` equals ${seed.headSha} and \`git rev-parse HEAD^{tree}\` equals ${tree}. Use the verified baseline supplied by OMP. ${read}`;
+	const tasks = (context: string, ...items: ReturnType<typeof item>[]) => call("task", { context, tasks: items, wake: "all" });
+	if (results.length === 2) return tasks("Reject this entire batch", item("RejectedSibling"),
+		item("Typo", contract("0".repeat(40)), `omni-haiku:low@${seed.ref}`));
+	if (results.length === 3) {
+		assert.match(text(last), /Typo: .*conflicts with the assignment/);
+		return tasks("Independent private checkouts.", item("Explicit", read, `omni-haiku:low@${pin.ref}`),
+			item("Contract", contract(seed.treeSha)), item("Idle"));
+	}
+	if (results.length === 4) {
+		assert.ok(text(last).includes(`Explicit: requested omni-haiku:low@${pin.ref}`), text(last));
+		assert.ok(text(last).includes(`Contract: requested omni-haiku@${seed.ref}`), text(last));
+		assert.match(text(last), /Idle: unpinned/);
+		return tasks("Same assignment under a new name.", item("Duplicate", contract(seed.treeSha), `omni-haiku@${seed.ref}`));
+	}
+	if (results.length === 5) {
+		assert.match(text(last), /Contract is already running/);
+		return call("wait");
+	}
+	if (last.isError || last.toolName === "wait" && /— (failed|cancelled)/.test(text(last))) throw new Error(text(last));
+	if (last.toolName === "write" || last.toolName === "task" || last.toolName === "wait" && /## Still Running|No reply within/.test(text(last))) return call("wait");
+	if (last.toolName === "wait") return shell("omni_transcript");
+	if (text(last).includes('"archive":')) return shell("omni_transcript --agent Idle --limit 1");
+	if (text(last).includes("Pinned baseline ·")) {
+		assert.ok(text(last).includes(`pinned @${seed.ref}`) && text(last).includes(`headSha=${seed.headSha}`), text(last));
+		return call("write", { path: "agent://Idle", content: `Your checkout was refreshed. Read the file again. ${read}` });
+	}
+	assert.match(text(last), /Contract · completed .*pinned @/);
+	if (!results.some(r => r.toolName === "bash" && text(r).includes('"archive":'))) {
+		assert.match(text(last), /Idle · completed .*Unpinned HEAD:/);
+		return shell(`omni_refresh --agent Idle --ref ${seed.ref}`);
+	}
+	if (!results.some(r => r.toolName === "task" && text(r).includes("ContextOnly"))) {
+		return tasks(`Resolver\nOmni-Snapshot: ${seed.ref}`, item("ContextOnly", `Resolve from the supplied snapshot. ${read}`));
+	}
+	assert.match(text(last), /ContextOnly · completed .*pinned @/);
+	return { text: "Dispatch verified" };
+}
+
 function pinned(messages: Message[]) {
 	const request = messages.map(text).join("\n").match(/Pin ([a-f0-9]{40}) ([a-f0-9]{40}) ([a-f0-9]{40}) (\d+)/);
 	assert.ok(request, "Run live/snapshot.ts");
@@ -218,7 +274,7 @@ function pinned(messages: Message[]) {
 export default function coordinator(pi: ExtensionAPI) {
 	pi.registerProvider("coord", {
 		api: "coord-workflow", baseUrl: "http://127.0.0.1", apiKey: "local-workflow",
-		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt", "parallel", "snapshot"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
+		models: ["handoff", "wake", "batch", "image", "blocked", "interrupt", "parallel", "snapshot", "dispatch"].map(id => ({ id, name: `Local ${id} protocol`, reasoning: false, input: ["text"],
 			contextWindow: 128_000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } })),
 		streamSimple(model, context, options = {}) {
 			return streamStep(model, options.signal, async () => {
@@ -232,6 +288,7 @@ export default function coordinator(pi: ExtensionAPI) {
 				if (model.id === "interrupt") return interrupt(context.messages);
 				if (model.id === "parallel") return parallel(context.messages);
 				if (model.id === "snapshot") return pinned(context.messages);
+				if (model.id === "dispatch") return dispatch(context.messages);
 				if (model.id === "batch") {
 					const reopen = context.messages.findLastIndex(m => m.role === "user" && text(m).includes("Inspect retained activity"));
 					if (reopen !== -1) {
@@ -253,7 +310,8 @@ export default function coordinator(pi: ExtensionAPI) {
 					const last = results.at(-1)!;
 					if (last.isError) throw new Error(text(last));
 					if (last.toolName === "task") {
-						await firstSession();
+						// A dashboard link can exist before the prompt is sent.
+						await firstSession("activity");
 						return call("omni_transcript");
 					}
 					const reads = results.filter(m => m.toolName === "omni_transcript").length;

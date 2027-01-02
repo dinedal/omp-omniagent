@@ -29,7 +29,7 @@ function stateOf(run: Run) {
 export function followUp({ agent, work, status }: Pick<Run, "agent" | "work" | "status">) {
 	const inspect = `omni_transcript({agent:"${work}"})`;
 	if (status.startsWith("approval required:")) return `${agent} is blocked on native ${status}. A message cannot approve it. Ask the user to review it.`;
-	if (status === "unconfirmed") return `${agent}: dispatch unconfirmed. Do not resend, detach or discard. Inspect ${inspect} and /omni status.`;
+	if (status === "unconfirmed") return `${agent}: native result unconfirmed. Do not resend, detach or discard. Inspect ${inspect} and /omni status.`;
 	if (status === "interrupted" || status === "failed") {
 		return `${agent}: OMP stopped; native completion is not implied. Inspect ${inspect} before omni_resume({agent:"${work}"}). Do not repeat the assignment.`;
 	}
@@ -58,11 +58,11 @@ function action(item: NativeItem) {
 // OMP's own task receipts also cover workers launched before this version,
 // including a task still starting up, before a native session exists.
 export function taskWorkers(details: unknown) {
-	type Task = { id?: string; agent?: string; resolvedModelIdentity?: string };
+	type Task = { id?: string; index?: number; agent?: string; resolvedModelIdentity?: string };
 	const d = details as { progress?: Task[]; results?: Task[] } | undefined;
 	const tasks = d?.progress ?? d?.results;
-	return Array.isArray(tasks) ? tasks.flatMap(t => t.id && (t.agent?.startsWith("omni-") || t.resolvedModelIdentity?.startsWith("omnigent/"))
-		? [{ id: t.id, role: t.agent ?? t.resolvedModelIdentity! }] : []) : [];
+	return Array.isArray(tasks) ? tasks.flatMap((t, index) => t.id && (t.agent?.startsWith("omni-") || t.resolvedModelIdentity?.startsWith("omnigent/"))
+		? [{ id: t.id, index: t.index ?? index, role: t.agent ?? t.resolvedModelIdentity! }] : []) : [];
 }
 
 export function roster(ctx: ExtensionContext) {
@@ -118,6 +118,11 @@ export class Transcripts {
 		this.#open(false)?.query("UPDATE runs SET status=? WHERE work=?").run(armed ? "resumable" : "interrupted", work);
 	}
 
+	checkout(work: string, key: string, head: string, pin?: string) {
+		this.#open(true)!.query("INSERT OR IGNORE INTO events(work,event,body) VALUES (?,?,?)")
+			.run(work, `${pin ? "baseline" : "head"}:${key}`, pin ? `Verified baseline: ${pin}` : `Unpinned HEAD: ${head}`);
+	}
+
 	start(work: string, agent: string, profile: string, route: Route | undefined, key: string) {
 		const db = this.#open(true)!;
 		// Reserve the attempt before VM startup, but never attribute the prior
@@ -136,7 +141,6 @@ export class Transcripts {
 		const status = (value: string) => db.query("UPDATE runs SET status=?, updated=? WHERE work=?").run(value, Date.now(), work);
 		return {
 			dispatched(selected: Route) { record(selected); },
-			baseline(label: string) { append(`baseline:${key}`, `Verified baseline: ${label}`); },
 			brief() { append(`brief:${key}`, "Native worker requested the OMP assignment (omp__brief)."); },
 			approval(waiting: boolean, link: string, summary?: string) {
 				// A guest's dashboard URL is valid only while that guest is running.
@@ -165,7 +169,10 @@ export class Transcripts {
 	view({ agent, before, limit = 24 }: Query, known = new Map<string, string>(), selected?: (agent: string) => string | undefined) {
 		if (!Number.isInteger(limit) || limit < 1 || limit > 80 || before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new Error("Use limit 1–80 and a positive before cursor");
 		const db = this.#open(false);
-		const runs = db?.query<Run, []>("SELECT * FROM runs ORDER BY updated DESC, rowid DESC").all() ?? [];
+		const runs = db?.query<Run & { checkout: string | null }, []>(
+			`SELECT *, (SELECT body FROM events WHERE work=runs.work AND (event LIKE 'baseline:%' OR event LIKE 'head:%')
+			ORDER BY seq DESC LIMIT 1) AS checkout FROM runs ORDER BY updated DESC, rowid DESC`,
+		).all() ?? [];
 		const named = agent?.trim().toLowerCase();
 		const matches = named ? runs.filter(r => r.agent.toLowerCase() === named || r.work === named) : runs;
 		const seen = new Set<string>();
@@ -175,7 +182,12 @@ export class Transcripts {
 			seen.add(r.agent);
 			const label = state === "running" || state.startsWith("approval required:") ? "active" : "last route";
 			const route = r.native ? `${label}: ${r.native}` : "no prompt sent";
-			return `${r.agent} · ${state} · omni-${r.profile} · ${route}${next ? ` · selected: ${next} (next turn)` : ""} · work ${r.work} · history://${r.agent}?detail=full`;
+			const head = r.checkout?.match(/headSha=([a-f0-9]{12})/)?.[1];
+			const ref = r.checkout?.match(/ref=([a-f0-9]{16})/)?.[1];
+			const plain = r.checkout?.match(/^Unpinned HEAD: ([a-f0-9]+)$/)?.[1];
+			const baseline = head ? `pinned${ref ? ` @${ref}` : ""} · head=${head}` :
+				plain ? `Unpinned HEAD: ${named ? plain : plain.slice(0, 12)}` : "no pin recorded";
+			return `${r.agent} · ${state} · omni-${r.profile} · ${route}${next ? ` · selected: ${next} (next turn)` : ""} · ${baseline} · work ${r.work} · history://${r.agent}?detail=full`;
 		});
 		for (const [id, role] of known) if ((!named || named === id.toLowerCase()) && !seen.has(id)) {
 			lines.push(`${id} · ${role} · OMP only (starting or predates native recording) · history://${id}?detail=full`);

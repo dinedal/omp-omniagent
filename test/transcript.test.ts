@@ -53,6 +53,23 @@ test("a running job is readable from a second reader; completed history survives
 	} finally { history.close(); }
 });
 
+test("the roster distinguishes the actual checkout from the requested role, even on a one-event page and after refresh", () => {
+	const book = new Transcripts(null);
+	const head = "a".repeat(40), ref = "e".repeat(16);
+	try {
+		const current = book.start("job", "Author", "haiku", claude, "first");
+		book.checkout("job", "first", head);
+		current.observed("Claude");
+		current.finish("completed");
+		expect(book.view({ agent: "Author", limit: 1 })).toContain(`Unpinned HEAD: ${head}`);
+		book.checkout("job", "refresh", "b".repeat(40), `headSha=${"b".repeat(40)} · ref=${ref}`);
+		const roster = book.view({});
+		expect(roster).toContain(`pinned @${ref} · head=${"b".repeat(12)}`);
+		expect(roster).not.toContain("Unpinned HEAD");
+		expect(book.latest("Author")?.key).toBe("first");
+	} finally { book.close(); }
+});
+
 test("a brief receipt survives a missing native feed and the approval link disappears when review ends", () => {
 	const book = new Transcripts(null);
 	const link = `http://127.0.0.1:6767/c/${"a".repeat(32)}`;

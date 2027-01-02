@@ -11,7 +11,7 @@ function render(file: string, { id, name, level }: Profile) {
 		throw new Error(`Invalid agent effort: ${level}`);
 	}
 	const label = name.replace(/[\s\p{Cc}]+/gu, " ").trim().replace(" · ", " with ");
-	const description = `${label}${level ? ` at ${level} effort` : ""}. Private HEAD or @ref from omni_snapshot. Repo-relative paths only; no Mac integration paths.`;
+	const description = `${label}${level ? ` at ${level} effort` : ""}. Private HEAD. Pin: omni-${id}[:effort]@ref from omni_snapshot. Repo-relative paths only; no Mac integration paths.`;
 	const body = `name: omni-${id}
 description: ${JSON.stringify(description)}
 model: omnigent/${id}${level ? `:${level}` : ""}

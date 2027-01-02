@@ -6,7 +6,9 @@ import { dirname, join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { beginJob, control, finishJob, interruptJob, refreshJob, snapshotReport } from "../src/jobs";
 import { prepareSnapshot, repository } from "../src/checkout";
-import { resumeWorker } from "../src/recovery";
+import { inspectRetained, resumeWorker } from "../src/recovery";
+import { Worker } from "../src/worker";
+import * as container from "../src/container";
 import { Transcripts } from "../src/transcript";
 import { collect } from "../src/gc";
 import { lockFile, LockBusy, project, savePrivate, stateRoot, Store } from "../src/store";
@@ -94,6 +96,85 @@ test("refresh refuses a busy or changed session and preserves the previous check
 	await finishJob(next.job, signal());
 	await action(`discard ${job.id}`);
 }), 15000);
+
+test("only completed, unchanged, standalone workers can move from HEAD to a sticky pin", () => fixture(async (root, action) => {
+	const snapshot = await prepareSnapshot(root, { baseSha: (await repository(root)).base });
+	await action("policy manual");
+	for (const agent of ["BusyBatch", "PendingEdits", "Idle"]) {
+		const store = new Store(root, agent);
+		const batch = agent === "BusyBatch" ? { id: "pair", size: 2 } : undefined;
+		const { job, path } = await beginJob(root, store.path, agy, { agent, batch });
+		const binding = { workspace: path, id: "b".repeat(32), host: "local", url: "local", route: { harness: agy, model: "helium" } } as const;
+		store.save({ binding, work: { id: job.id, source: root }, last: { key: "first", external: "original" } });
+		if (agent === "PendingEdits") writeFileSync(join(path, "unpublished"), "keep");
+		await finishJob(job, signal());
+		const target = { agent, work: job.id };
+		const refresh = () => refreshJob(root, target, snapshot, async (_, journal) => { assert.equal(journal.last?.external, "original"); });
+		if (agent !== "Idle") {
+			await assert.rejects(refresh(), /no pending changes or batch/);
+			assert.ok(!store.load()?.work?.pinned);
+			if (!batch) assert.equal(readFileSync(join(path, "unpublished"), "utf8"), "keep");
+			continue;
+		}
+		const { archive } = await refresh();
+		assert.equal(store.load()?.work?.pinned, true);
+		assert.equal(store.load()?.binding.id, binding.id);
+		assert.equal(readFileSync(join(archive, "work/lib/input"), "utf8"), "base\n");
+		await action("policy verified");
+		const next = { previous: job.id, agent, pinned: store.load()!.work!.pinned };
+		const follow = await beginJob(root, store.path, agy, next);
+		assert.equal(follow.job.policy, "manual");
+		writeFileSync(join(path, "solo"), "worker");
+		assert.match((await finishJob(follow.job, signal()))!, /workerPatch/);
+		assert.ok(!existsSync(join(root, "solo")));
+		await action(`discard ${job.id}`);
+		await assert.rejects(beginJob(root, store.path, agy, next), /Pinned checkout unavailable/);
+	}
+}), 15000);
+
+test("an acknowledged but interrupted Claude follow-up exposes the earlier export without making it current", () => fixture(async (root, action) => {
+	const store = new Store(root, "author"), book = new Transcripts(null);
+	const snapshot = await prepareSnapshot(root, { baseSha: (await repository(root)).base });
+	const route = { harness: "claude-native", model: "claude-haiku-5-5" } as const;
+	const agent = "Runtime";
+	const first = await beginJob(root, store.path, route.harness, { agent, snapshot });
+	const work = first.job.id;
+	writeFileSync(join(first.path, "before"), "earlier\n");
+	await finishJob(first.job, signal());
+	const later = await beginJob(root, store.path, route.harness, { agent, previous: work, pinned: true });
+	writeFileSync(join(later.path, "after"), "not exported\n");
+	store.save({ binding: { id: "b".repeat(32), route, url: "local", workspace: "/workspace", host: "local" },
+		work: { id: work, source: root, pinned: true }, last: { key: "first", external: "original" }, pending: { key: "next", inputId: "ack" } });
+	interruptJob(later.job, new Error("lost guest"));
+	book.start(work, agent, "haiku", route, "next").finish("unconfirmed");
+	try {
+		const info = await inspectRetained(root, book, agent);
+		assert.match(info, /input acknowledged; completion unconfirmed/);
+		assert.match(info, /retainedPatch=.*changes.patch · earlier turn only/);
+		assert.doesNotMatch((await snapshotReport(root, { agent, work }))!, /workerPatch=/);
+		const patch = readFileSync(join(later.job.dir, "changes.patch"), "utf8");
+		assert.match(patch, /earlier/);
+		assert.doesNotMatch(patch, /not exported/);
+		await assert.rejects(resumeWorker(root, book, agent, signal()), /unconfirmed/);
+		await assert.rejects(action(`merge ${work}`), /Only captured/);
+	} finally { book.close(); }
+}));
+
+test("a lost binding cannot launch on HEAD; a VM stop failure cannot hide the original fault", () => fixture(async (root, action) => {
+	const worker = new Worker(root, "broken", () => {}, { agent: "Author" });
+	const model = { id: "haiku", name: "Haiku", target: "claude-haiku-5-5", pin: false, levels: ["low"], level: "low" };
+	const send = (content: string) => worker.step(model, { messages: [{ role: "user", timestamp: 1, content }] }, { sessionId: "broken", cursorRole: "main" });
+	const check = spyOn(container, "checkContainer").mockResolvedValue(undefined);
+	const connect = spyOn(container, "connectGuest").mockRejectedValue(new Error("tunnel lost"));
+	const stop = spyOn(container, "stopContainer").mockRejectedValue(new Error("stop timed out"));
+	try {
+		await assert.rejects(send("Complete assignment thoroughly: Edit file.\nOmni-Snapshot: aabbccddeeff0011"), /launch binding/);
+		assert.equal(check.mock.calls.length, 0);
+		await assert.rejects(send("Edit file."), /tunnel lost.*stop also failed: stop timed out/);
+		assert.match(await action("status"), /tunnel lost.*stop also failed: stop timed out/);
+		assert.ok(!worker.journal);
+	} finally { stop.mockRestore(); connect.mockRestore(); check.mockRestore(); await worker.stop(); }
+}));
 
 test("verified batches land once, only after both workers and an independent check pass", () => fixture(async (root, action) => {
 	await action("verify test -f first && test -f second && echo stray > generated");

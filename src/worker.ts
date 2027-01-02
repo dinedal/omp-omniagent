@@ -40,10 +40,11 @@ interface Active {
 	error?: Error;
 }
 
-function unconfirmed({ binding, work }: Journal) {
+function unconfirmed({ binding, work, pending }: Journal) {
 	const where = binding.route.harness === "antigravity-native" ? ` Inspect ${dashboard(binding.id)} for approvals.` : "";
 	const history = work ? ` Check omni_transcript({agent:"${work.id}"}) and /omni status.` : " Check /omni status.";
-	return `Dispatch unconfirmed. Do not resend or detach.${where}${history}`;
+	const status = pending?.inputId ? "Native input acknowledged; completion unconfirmed." : "Dispatch unconfirmed.";
+	return `${status} Do not resend or detach.${where}${history}`;
 }
 
 export class Worker {
@@ -156,6 +157,9 @@ export class Worker {
 		const kind = sessionKind(options);
 		const readOnly = kind !== "main";
 		const request = assignment({ ...context, tools: active.tools }, false, kind, previous?.last?.guidance);
+		if (kind === "main" && this.scope.agent && !previous && request.snapshotRef && request.snapshotRef !== this.scope.snapshot?.info.ref) {
+			throw new Error(`Missing or mismatched Omni launch binding for @${request.snapshotRef}. No worker started; refusing to use HEAD.`);
+		}
 		if (pending && pending.key !== request.key) throw new Error(unconfirmed(previous));
 		if (previous?.last?.key === request.key) throw new Error("This OMP request has already completed; refusing to repeat it");
 		// Reconcile a journaled dispatch on the original harness only. The auto route
@@ -172,6 +176,7 @@ export class Worker {
 		this.#batch = undefined;
 		this.report("worktree", `${job.id} · ${claude ? "Apple Container" : "macOS"} · ${baselineLabel(job.repo)}`);
 		let home: Awaited<ReturnType<typeof checkpointGuest>> | undefined;
+		let stopFailure: string | undefined;
 		const retainDisk = (error: unknown) => {
 			this.report("retained", `${job.id} · Claude VM retained · ${error instanceof Error ? error.message.split("\n")[0] : "checkpoint unavailable"}`);
 		};
@@ -184,7 +189,7 @@ export class Worker {
 			const history = kind === "main" && this.scope.transcripts;
 			if (history) this.#record(active, () => {
 				active.record = history.start(job.id, this.scope.agent ?? "Main", model.id, pending ? previous!.binding.route : undefined, task.key);
-				if (job.repo.snapshot) active.record.baseline(baselineLabel(job.repo));
+				history.checkout(job.id, task.key, job.repo.base, job.repo.snapshot && baselineLabel(job.repo));
 			});
 			if (feedback) {
 				// Only a fresh instruction from OMP can reopen a failed candidate.
@@ -235,7 +240,7 @@ export class Worker {
 					throw error;
 				}
 			};
-			let result: Answer;
+			let result: Answer | undefined;
 			if (claude) {
 				let vm: Awaited<ReturnType<typeof connectGuest>> | undefined;
 				try {
@@ -251,7 +256,11 @@ export class Worker {
 				} finally {
 					vm?.close();
 					this.link = undefined;
-					await stopContainer(job.id);
+					try { await stopContainer(job.id); }
+					catch (error) {
+						if (result) throw error; // Never capture while the guest may still be writing.
+						stopFailure = error instanceof Error ? error.message.split("\n")[0] : "unknown stop failure";
+					}
 				}
 			} else result = await execute(path);
 			active.media.close();
@@ -268,8 +277,8 @@ export class Worker {
 		} catch (error) {
 			const unresolved = this.journal?.pending ? unconfirmed(this.journal) : undefined;
 			const reason = error instanceof Error ? error.message : "Omnigent worker failed";
-			const message = unresolved ? `${reason} ${unresolved}` : reason;
-			interruptJob(job, unresolved ? new Error(message) : error);
+			const message = [reason, unresolved, stopFailure && `Claude VM stop also failed: ${stopFailure}`].filter(Boolean).join(" ");
+			interruptJob(job, new Error(message));
 			const status = unresolved ? "unconfirmed" : job.stage;
 			this.#record(active, () => active.record?.finish(status));
 			const advice = this.scope.agent && !unresolved && followUp({ agent: this.scope.agent, work: job.id, status });

@@ -5,6 +5,7 @@ import { join, relative, resolve } from "node:path";
 import { identity } from "./store";
 
 export interface Baseline {
+	ref?: string;
 	baseSha: string;
 	headSha: string;
 	treeSha: string;

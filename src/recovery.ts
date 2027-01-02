@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { dashboard, snapshot, trustedWorkspace } from "./api";
@@ -38,7 +38,18 @@ export async function inspectRetained(cwd: string, book: Transcripts, agent: str
 	const target = book.latest(agent);
 	if (!target || !["interrupted", "unconfirmed", "failed", "resumable"].includes(target.status)) return "";
 	const { job, journal } = await retainedWorker(cwd, target);
-	if (job.harness !== "antigravity-native") return "Claude's terminal is available only inside its original Apple Container.";
+	if (job.harness !== "antigravity-native") {
+		const lines = ["Claude's terminal is available only inside its original Apple Container."];
+		if (journal.pending?.inputId) lines.push("Native input acknowledged; completion unconfirmed. Do not resend.");
+		// A failed follow-up must not make an earlier export invisible or
+		// misrepresent that earlier patch as the result of the pending turn.
+		if (job.repo.snapshot && journal.pending && journal.last) {
+			const path = join(job.dir, "changes.patch");
+			const file = lstatSync(path, { throwIfNoEntry: false });
+			if (file?.isFile() && file.size) lines.push(`retainedPatch=${path} · earlier turn only, not the pending changes. Review separately.`);
+		}
+		return lines.join("\n");
+	}
 	const link = dashboard(journal.binding.id);
 	const signal = AbortSignal.timeout(7500);
 	const state = await agyState(journal, signal);
@@ -75,7 +86,7 @@ async function stoppedClaude(job: Job) {
 export async function refreshWorker(cwd: string, book: Transcripts, name: string, prepared: PreparedSnapshot, signal: AbortSignal) {
 	const target = latest(book, name);
 	if (target.status !== "completed") throw new Error("Wait for a completed worker before refreshing its baseline");
-	const result = await refreshJob(cwd, target, prepared, async (job, journal) => {
+	const { baseline, ...result } = await refreshJob(cwd, target, prepared, async (job, journal) => {
 		signal.throwIfAborted();
 		if (job.harness === "claude-native") {
 			if (!await stoppedClaude(job)) throw new Error("Cannot confirm the original stopped Claude worker or checkpoint");
@@ -85,8 +96,11 @@ export async function refreshWorker(cwd: string, book: Transcripts, name: string
 		}
 		signal.throwIfAborted();
 	});
-	const { baseSha, headSha, treeSha, patchSha256 } = prepared.info;
-	return { ...result, agent: target.agent, baseSha, headSha, treeSha, patchSha256, next: `Send one new correction via write agent://${target.agent}. No prompt sent.` };
+	const { ref, baseSha, headSha, treeSha, patchSha256 } = prepared.info;
+	let warning: string | undefined;
+	try { book.checkout(result.work, crypto.randomUUID(), headSha, baseline); }
+	catch { warning = "Refresh completed but transcript unavailable. Check /omni status, do not repeat refresh."; }
+	return { ...result, agent: target.agent, ref, baseSha, headSha, treeSha, patchSha256, warning, next: `Send one new correction via write agent://${target.agent}. No prompt sent.` };
 }
 
 export async function resumeWorker(cwd: string, book: Transcripts, name: string, signal: AbortSignal) {

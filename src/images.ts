@@ -38,8 +38,12 @@ function automatic(files: string[]) {
 		if (files.includes("bun.lock") || files.includes("bun.lockb")) commands.push("bun install --frozen-lockfile --ignore-scripts");
 		else if (files.includes("package-lock.json")) commands.push("npm ci --ignore-scripts --no-audit --no-fund");
 	}
-	if (!commands.length) throw new Error("No supported committed root dependencies. Use uv.lock with pyproject.toml, requirements.txt, an npm/Bun lockfile, or supply a setup command.");
 	return commands.join("\n");
+}
+
+export function imageHint(files: string[], ref: string) {
+	return automatic(files) ? `If Claude needs these dependencies, use omni_image --action build --ref ${ref}.` :
+		"No automatic Claude dependency build for this snapshot. Skip omni_image unless providing custom --setup.";
 }
 
 export async function manageImage(cwd: string, action: string, setup: string | undefined, signal: AbortSignal, snapshot?: PreparedSnapshot) {
@@ -63,6 +67,7 @@ export async function manageImage(cwd: string, action: string, setup: string | u
 		if (setup && (/\$\$SEC\d+\$\$|<SEC(?:\s|>)|\x00/i.test(setup) || setup.length > 8192)) throw new Error("Use a short, credential-free image setup command");
 		const inputs = snapshot ? snapshotInputs(snapshot) : await dependencyInputs(repo.root, repo.base);
 		const script = setup || automatic(inputs.names);
+		if (!script) throw new Error("No supported committed root dependencies. Skip the build or supply --setup. Automatic builds need uv.lock with pyproject.toml, requirements.txt, or package.json with an npm/Bun lockfile.");
 		const recipe = identity(baseImage, inputs.key, script);
 		const current = read<Prepared>(path);
 		if (current?.recipe === recipe && await imageDigest(current.name, signal) === current.digest) return `Reused project image ${current.name}`;
