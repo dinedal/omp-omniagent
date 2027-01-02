@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rm, writeFile
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { identity } from "./store";
+import type { IntegrationTarget } from "./target";
 
 export interface Baseline {
 	ref?: string;
@@ -12,8 +13,15 @@ export interface Baseline {
 	patchSha256?: string;
 	inputs: string;
 }
-export interface PreparedSnapshot { root: string; info: Baseline; pack?: Uint8Array; manifests: string[] }
-type Repo = { root: string; branch: string; base: string; scope: string; snapshot?: Baseline };
+export interface PreparedSnapshot {
+	root: string;
+	info: Baseline;
+	pack?: Uint8Array;
+	manifests: string[];
+	target?: IntegrationTarget;
+	resolves?: string[];
+}
+export type Repo = { root: string; branch: string; base: string; scope: string; snapshot?: Baseline };
 type Change = { repo: Repo; dir: string; id: string };
 
 // In particular, don't inherit a caller's GIT_DIR, index, config, helpers or attributes.
@@ -37,7 +45,7 @@ async function run(cwd: string, args: string[], input?: string | Uint8Array | nu
 	return out;
 }
 
-async function git(cwd: string, ...args: string[]) {
+export async function git(cwd: string, ...args: string[]) {
 	return utf8.decode(await run(cwd, args)).replace(/\n$/, "");
 }
 
@@ -134,7 +142,7 @@ export async function prepareSnapshot(cwd: string, request: {
 	}
 	return temporary(async root => {
 		await init(root, repo.root, baseSha);
-		let headSha = baseSha, patchSha256: string | undefined, pack: Uint8Array | undefined;
+		let patchSha256: string | undefined;
 		if (request.snapshotPatch !== undefined) {
 			const patch = await patchFile(repo.root, request.snapshotPatch);
 			patchSha256 = new Bun.CryptoHasher("sha256").update(patch).digest("hex");
@@ -150,19 +158,25 @@ export async function prepareSnapshot(cwd: string, request: {
 			if (Buffer.compare(patch, await run(root, [...patchArgs, baseSha, "--"]))) {
 				throw new Error("snapshotPatch mismatch. Generate git diff --binary --full-index --no-renames <baseSha> with all additions staged.");
 			}
-			const tree = await git(root, "write-tree");
-			headSha = await git(root, "commit-tree", tree, "-p", baseSha, "-m", "Omni private baseline");
-			// Freeze only the additional objects once. Never publish this commit
-			// to the host repository or use a worker-controlled .git for export.
-			pack = await run(root, ["pack-objects", "--stdout", "--revs"], `${headSha}\n^${baseSha}\n`);
 		}
-		const treeSha = await git(root, "rev-parse", `${headSha}^{tree}`);
-		if (request.treeSha !== undefined && treeSha !== request.treeSha.toLowerCase()) {
+		const prepared = await freeze(root, repo.root, baseSha, patchSha256);
+		if (request.treeSha !== undefined && prepared.info.treeSha !== request.treeSha.toLowerCase()) {
 			throw new Error("Snapshot treeSha mismatch. Include all new files and dependencies. No worker launched.");
 		}
-		const inputs = await dependencyInputs(root, headSha);
-		return { root: repo.root, info: { baseSha, headSha, treeSha, patchSha256, inputs: inputs.key }, pack, manifests: inputs.names };
+		return prepared;
 	});
+}
+
+// Only the disposable repository gets the synthetic commit and supplemental objects.
+async function freeze(root: string, source: string, baseSha: string, patchSha256?: string): Promise<PreparedSnapshot> {
+	let headSha = baseSha, pack: Uint8Array | undefined;
+	const treeSha = patchSha256 ? await git(root, "write-tree") : await git(root, "rev-parse", `${baseSha}^{tree}`);
+	if (patchSha256) {
+		headSha = await git(root, "commit-tree", treeSha, "-p", baseSha, "-m", "Omni private baseline");
+		pack = await run(root, ["pack-objects", "--stdout", "--revs"], `${headSha}\n^${baseSha}\n`);
+	}
+	const inputs = await dependencyInputs(root, headSha);
+	return { root: source, info: { baseSha, headSha, treeSha, patchSha256, inputs: inputs.key }, pack, manifests: inputs.names };
 }
 
 // Use the same manifest allowlist as a normal image build. The installer
@@ -340,16 +354,88 @@ export async function capture(repo: Repo, dir: string): Promise<string[]> {
 	});
 }
 
+export const evidenceDir = ".omni-conflicts";
+
+// Read the linked worktree with a private index. Neither the user's index nor
+// the coordinator's staging area is an input to (or changed by) delegation.
+export async function freezeTarget(repo: Repo, target: IntegrationTarget, base: string, evidence: Map<string, string>) {
+	return temporary(async root => {
+		await init(root, repo.root, base);
+		await git(root, "read-tree", base);
+		await snapshot(root, target.path, base);
+		await review(root, base, ".");
+		if (evidence.size) {
+			if (await git(root, "ls-files", "--", evidenceDir) || await lstat(join(target.path, evidenceDir)).then(() => true, e => {
+				if (e.code !== "ENOENT") throw e;
+				return false;
+			})) throw new Error(`The resolver needs ${evidenceDir}/ reserved for conflict evidence`);
+			for (const [id, dir] of evidence) {
+				const oid = await git(root, "hash-object", "-w", "--no-filters", "--", join(dir, "changes.patch"));
+				await git(root, "update-index", "--add", "--cacheinfo", `100644,${oid},${evidenceDir}/${id}.patch`);
+			}
+		}
+		const patch = await run(root, [...patchArgs, base, "--"]);
+		const prepared = await freeze(root, repo.root, base, patch.length ? new Bun.CryptoHasher("sha256").update(patch).digest("hex") : undefined);
+		prepared.target = target;
+		if (evidence.size) prepared.resolves = [...evidence.keys()];
+		prepared.info.ref = identity(target.id, base, prepared.info.treeSha).slice(0, 16);
+		return prepared;
+	});
+}
+
+export class TargetConflict extends Error {}
+
+// Three-way merge only in a disposable index: never leave conflict markers,
+// stages or a partially accepted multi-file patch in the integration checkout.
+export async function applyToTarget(change: Change, target: IntegrationTarget, head: string,
+	revalidate: () => Promise<string>, signal: AbortSignal) {
+	const { repo, dir } = change;
+	return temporary(async root => {
+		await loadBaseline(root, repo, dir);
+		await git(root, "read-tree", head);
+		await snapshot(root, target.path, head);
+		const before = await git(root, "write-tree");
+		try {
+			await git(root, "apply", "--cached", "--3way", "--whitespace=nowarn", "--", join(dir, "changes.patch"));
+		} catch (error) {
+			throw new TargetConflict(`Conflict: ${error}`);
+		}
+		const paths = await review(root, before, repo.scope);
+		for (const name of paths) {
+			const normalized = normalizedName(name);
+			if (/(^|\/)\.gitattributes$/.test(normalized) || normalized.split("/")[0] === evidenceDir) {
+				throw new Error(`Cannot integrate worker changes to ${name}`);
+			}
+		}
+		if (!paths.length) return paths;
+		const patch = await run(root, [...patchArgs, before, "--"]);
+		await git(root, "read-tree", before);
+		if (await revalidate() !== head) throw new Error("Integration target moved during integration");
+		signal.throwIfAborted();
+		// read-tree populated blob IDs, not stat data. Verify the files
+		// against those IDs before apply --index checks for concurrent edits.
+		const destination = [`--git-dir=${root}/.git`, `--work-tree=${target.path}`];
+		await git(target.path, ...destination, "update-index", "--refresh");
+		signal.throwIfAborted();
+		await run(target.path, [...destination, "apply", "--index", "--whitespace=nowarn", "-"], patch);
+		return paths;
+	});
+}
+
+export async function checkConfig(repo: Repo) {
+	const config = records(await run(repo.root, ["config", "--null", "--list", "--name-only"]));
+	if (config.some(key => /^filter\..+\.(clean|smudge|process|required)$/.test(key) || key === `branch.${repo.branch}.mergeoptions`)) {
+		throw new Error("Cannot safely integrate with local Git filters or custom merge options");
+	}
+}
+
 async function clean(repo: Repo, expected?: string) {
 	const { root } = repo;
 	const state = await readdir(await git(root, "rev-parse", "--absolute-git-dir"));
 	if (state.some(name => /^(MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|BISECT_START|sequencer|rebase-apply|rebase-merge|index\.lock)$/.test(name))) {
 		throw new Error("Cannot integrate during another Git operation");
 	}
-	const config = records(await run(root, ["config", "--null", "--list", "--name-only"]));
-	if (config.some(key => /^filter\..+\.(clean|smudge|process|required)$/.test(key) || key === `branch.${repo.branch}.mergeoptions`)) {
-		throw new Error("Cannot safely integrate with local Git filters or custom merge options");
-	}
+	await checkConfig(repo);
 	const index = records(await run(root, ["ls-files", "-v", "-z"]));
 	if (index.some(path => !path.startsWith("H ")) || await git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none")) {
 		throw new Error("Integration needs a clean working tree and index (including untracked files)");

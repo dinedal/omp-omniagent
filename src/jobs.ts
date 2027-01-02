@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import type { Harness } from "./api";
-import { capture, createCheckout, dependencyInputs, integrate, repository, type PreparedSnapshot } from "./checkout";
+import { applyToTarget, capture, createCheckout, dependencyInputs, freezeTarget, integrate, repository, TargetConflict,
+	type PreparedSnapshot, type Repo } from "./checkout";
+import { selectedTarget, selectTarget, targetHead, type IntegrationTarget, type TargetRequest } from "./target";
 import { hasCheckpoint, stopContainer, type RuntimeImage } from "./container";
 import { projectImage } from "./images";
 import { lockFile, processAlive, project, read, savePrivate, stateRoot, Store, type Journal } from "./store";
 import { CheckFailed, projectChecks, verifier } from "./verify";
 
-type Repo = Awaited<ReturnType<typeof repository>>;
 type Policy = "verified" | "manual" | "never";
 interface Settings { policy: Policy; verify?: string; scope?: string }
 export interface Batch { id: string; size: number }
@@ -23,7 +24,12 @@ export interface Job {
 	batch?: Batch;
 	pid: number;
 	policy: Policy;
-	stage: "running" | "idle" | "ready" | "checks-failed" | "blocked" | "interrupted" | "resumable" | "refreshing" | "merged";
+	stage: "running" | "idle" | "ready" | "checks-failed" | "blocked" | "interrupted" | "resumable" | "refreshing" | "merged" | "applying" | "integrated";
+	target?: IntegrationTarget;
+	attempt?: string;
+	conflict?: boolean;
+	resolves?: string[];
+	resolvedBy?: string;
 	archived?: boolean;
 	resume?: { session: string; external: string; key: string };
 	files: string[];
@@ -68,11 +74,64 @@ function approved(repo: Repo, requested?: string) {
 	return relative(repo.root, dir) || ".";
 }
 
+// A target authorizes only uncommitted edits in a separate candidate. It
+// never grants a new scope, or permission to fast-forward the source branch.
+function targetPolicy(repo: Repo) {
+	const config = settings(repo.root);
+	if (config.policy === "never") throw new Error("Omni policy never prohibits integration targets");
+	return approved(repo, config.scope);
+}
+
+export async function integrationTarget(cwd: string, session: string, request: TargetRequest) {
+	const repo = await repository(cwd);
+	return locked(repo.root, async () => {
+		const prior = selectedTarget(cwd, session);
+		if (request.action === "create" || request.action === "set") targetPolicy(repo);
+		if (request.action === "clear" && prior && list(repo.root).some(j => j.target?.id === prior.id && alive(j))) {
+			throw new Error("Wait for running integration workers before clearing the target");
+		}
+		const active = await selectTarget(repo, cwd, session, request);
+		const target = active ?? prior;
+		const workers = target && list(repo.root).filter(j => j.target?.id === target.id).map(job => ({
+			agent: job.agent, work: job.id, state: job.resolvedBy ? "resolved" : job.stage === "running" && !alive(job) ? "interrupted" : job.stage,
+			files: job.files.length, reason: job.resolvedBy ? undefined : job.reason, resolvedBy: job.resolvedBy,
+		}));
+		return { active: !!active, path: target?.path, baseSha: target?.baseSha, workers };
+	});
+}
+
+function conflicts(repo: Repo, target: IntegrationTarget, ids: string[]) {
+	return ids.map(id => {
+		const job = load(repo.root, id);
+		if (!job?.conflict || job.stage !== "blocked" || job.resolvedBy || job.target?.id !== target.id || job.repo.scope !== repo.scope) {
+			throw new Error(`No unresolved conflict ${id} for this integration target and scope`);
+		}
+		return job;
+	});
+}
+
+export async function targetSnapshot(cwd: string, session: string, resolves: string[] = []) {
+	const target = selectedTarget(cwd, session);
+	if (!target) {
+		if (resolves.length) throw new Error("Omni-Resolve needs an active integration target");
+		return;
+	}
+	const repo = await repository(cwd);
+	return locked(repo.root, async () => {
+		repo.scope = targetPolicy(repo);
+		const base = await targetHead(repo, target);
+		const evidence = new Map(conflicts(repo, target, resolves).map(j => [j.id, j.dir]));
+		const prepared = await freezeTarget(repo, target, base, evidence);
+		if (await targetHead(repo, target) !== base) throw new Error("Integration target moved during snapshot");
+		return prepared;
+	});
+}
+
 type Target = { agent: string; work: string };
 
 function retained(repo: Repo, cwd: string, target: Target, refresh = false) {
 	const job = load(repo.root, target.work);
-	const allowed = refresh ? ["idle", "ready", "blocked", "checks-failed"] : ["running", "interrupted", "resumable"];
+	const allowed = refresh ? ["idle", "ready", "blocked", "checks-failed", "integrated"] : ["running", "interrupted", "resumable"];
 	if (!job || (job.agent ?? "Main") !== target.agent || alive(job) || !allowed.includes(job.stage)) {
 		throw new Error(`No ${refresh ? "completed" : "interrupted"} worker with this identity`);
 	}
@@ -130,6 +189,15 @@ export async function beginJob(cwd: string, owner: string, harness: Harness, opt
 		const all = list(repo.root);
 		if (all.some(j => j.owner === owner && alive(j))) throw new Error("This Omnigent worker is already active");
 		const prior = all.find(j => j.id === options.previous && j.owner === owner);
+		const target = options.snapshot?.target ?? prior?.target;
+		if (target) {
+			if (realpathSync(cwd) !== target.cwd) throw new Error("Integration target belongs to a different OMP workspace");
+			targetPolicy(repo);
+			await targetHead(repo, target);
+			if (prior && !["idle", "interrupted", "resumable", "running"].includes(prior.stage)) {
+				throw new Error("Integration worker needs a refreshed checkout before another turn");
+			}
+		}
 		if (prior?.stage === "refreshing") throw new Error("Incomplete snapshot refresh. Inspect the retained checkout before continuing.");
 		if (options.pinned && !prior?.repo.snapshot) throw new Error("Pinned checkout unavailable. Launch a fresh task with its snapshot ref.");
 		if (options.snapshot) {
@@ -165,6 +233,7 @@ export async function beginJob(cwd: string, owner: string, harness: Harness, opt
 		const retained = reusable && prior.stage !== "idle" ? prior : undefined;
 		const policy = retained && retained.policy !== "verified" ? retained.policy : config.policy;
 		const job: Job = { id, dir, repo: reusable ? prior.repo : repo, owner, harness, image,
+			target, attempt: target ? randomUUID() : undefined, resolves: options.snapshot?.resolves ?? prior?.resolves,
 			policy: options.readOnly ? "never" : repo.snapshot && policy === "verified" ? "manual" : policy,
 			agent: options.agent, batch: retained?.batch ?? options.batch, archived: prior?.archived, stage: "running", pid: process.pid, files: [] };
 		save(job);
@@ -196,6 +265,12 @@ export async function refreshJob(cwd: string, target: Target, prepared: Prepared
 	pin(repo, prepared);
 	return locked(repo.root, async () => {
 		const { job, journal } = retained(repo, cwd, target, true);
+		if (job.target?.id !== prepared.target?.id) throw new Error("Cannot change a worker's integration target. Start a fresh named worker.");
+		if (job.target) {
+			targetPolicy(repo);
+			await targetHead(repo, job.target);
+			if (job.stage === "blocked" && !job.resolvedBy) throw new Error(`Work ${job.id} is not integrated. ${job.reason}`);
+		}
 		repo.scope = approved(repo, settings(repo.root).scope);
 		if (job.repo.branch !== repo.branch || job.repo.scope !== repo.scope ||
 			journal.pending || !journal.last?.external) throw new Error("Refresh requires a completed worker on the same branch and scope, with confirmed dispatch");
@@ -208,7 +283,8 @@ export async function refreshJob(cwd: string, target: Target, prepared: Prepared
 		const stage = mkdtempSync(join(job.dir, ".refresh-"));
 		const archive = join(job.dir, `previous-${randomUUID()}`);
 		const next: Job = { ...job, repo, policy: job.policy === "verified" ? "manual" : job.policy,
-			stage: "idle", files: [], archived: true, reason: undefined, batch: undefined };
+			stage: "idle", files: [], archived: true, reason: undefined, batch: undefined,
+			conflict: undefined, resolvedBy: undefined, resolves: undefined };
 		try {
 			await createCheckout(repo, stage, prepared);
 			await confirm(job, journal);
@@ -313,10 +389,55 @@ async function publish(jobs: Job[], config: Settings, signal: AbortSignal) {
 	return lines.join("\n");
 }
 
+async function finishTarget(job: Job, target: IntegrationTarget, signal: AbortSignal, onIdle?: () => Promise<void>) {
+	const current = load(job.repo.root, job.id);
+	if (current?.stage !== "running" || current.attempt !== job.attempt) throw new Error("This worker return was already handled");
+	job.files = await capture(job.repo, job.dir);
+	signal.throwIfAborted();
+	if (!job.files.length) {
+		job.stage = "idle";
+		save(job);
+		await onIdle?.();
+		return `Work ${job.id} · Integration target unchanged. No worker changes.${job.resolves?.length ? " Conflict still open." : ""}`;
+	}
+	// After a crash, an applying record must be inspected, never replayed.
+	job.stage = "applying";
+	save(job);
+	let applied: string[];
+	let resolved: Job[];
+	try {
+		const repo = await repository(target.cwd);
+		if (targetPolicy(repo) !== job.repo.scope || job.policy === "never") throw new Error("Approved scope or integration policy changed");
+		resolved = conflicts(job.repo, target, job.resolves ?? []);
+		const validate = () => targetHead(repo, target);
+		const head = await validate();
+		if (head !== job.repo.base) throw new TargetConflict("Conflict: integration target HEAD moved since dispatch");
+		applied = await applyToTarget(job, target, head, validate, signal);
+	} catch (error) {
+		job.stage = "blocked";
+		job.conflict = error instanceof TargetConflict;
+		job.reason = reason(error);
+		save(job);
+		const next = job.conflict ? `Start a fresh resolver with a separate line "Omni-Resolve: ${job.id}" in its task.` :
+			"Inspect the candidate and retained patch. Do not reapply blindly.";
+		return `Work ${job.id} · Integration target blocked. ${job.reason} ${next}`;
+	}
+	job.stage = "integrated";
+	save(job);
+	for (const prior of resolved) {
+		prior.resolvedBy = job.id;
+		save(prior);
+	}
+	await onIdle?.();
+	return `Work ${job.id} · ${applied.length ? `Applied to integration target · ${applied.length} files` : "Already present in integration target"}. Uncommitted; review there.`;
+}
+
 // Must be called only after the native owner has stopped. The worker can never
 // submit a path list, a command or a branch to this gate.
 export async function finishJob(job: Job, signal: AbortSignal, readOnly = false, onIdle?: () => Promise<void>) {
 	signal.throwIfAborted();
+	const target = job.target;
+	if (target && !readOnly) return locked(job.repo.root, () => finishTarget(job, target, signal, onIdle));
 	job.files = await capture(job.repo, job.dir);
 	return locked(job.repo.root, async () => {
 		signal.throwIfAborted();
@@ -361,10 +482,13 @@ export function baselineLabel(repo: Repo) {
 export async function snapshotReport(cwd: string, target: Target) {
 	const job = load((await repository(cwd)).root, target.work);
 	if (!job?.repo.snapshot || (job.agent ?? "Main") !== target.agent) return;
-	const delta = ["ready", "checks-failed", "blocked"].includes(job.stage) && job.files.length ?
+	const delta = job.stage === "integrated" ? "Applied to integration target. Do not apply this patch again." :
+		job.resolvedBy ? `Resolved by ${job.resolvedBy}. Do not reapply.` :
+		["ready", "checks-failed", "blocked"].includes(job.stage) && job.files.length ?
 		`workerPatch=${join(job.dir, "changes.patch")} · ${job.files.length} files (worker changes only, coordinator path)` :
 		job.stage === "idle" ? "No worker changes." : "No completed worker patch for this turn.";
-	return `Pinned baseline · ${baselineLabel(job.repo)}\n${delta}`;
+	const destination = job.target ? `\nIntegration target · ${job.target.path} · ${job.stage}${job.reason ? ` · ${job.reason}` : ""}` : "";
+	return `Pinned baseline · ${baselineLabel(job.repo)}${destination}\n${delta}`;
 }
 
 function describe(job: Job) {
@@ -423,6 +547,7 @@ export async function control(cwd: string, input: string, signal: AbortSignal) {
 			return `${path}\n${patch.replaceAll(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, " ")}${statSync(path).size > 24_000 ? "\n… full patch at path above" : ""}`;
 		}
 		if (action !== "merge" || config.policy === "never") throw new Error("Merging is disabled. Use /omni policy manual to enable explicit integration.");
+		if (jobs.some(j => j.target)) throw new Error("Integration target workers never merge into the source checkout");
 		if (jobs.some(j => !["ready", "checks-failed", "blocked"].includes(j.stage))) throw new Error("Only captured, completed work is eligible for integration");
 		for (const item of jobs) if (approved(repo, config.scope) !== item.repo.scope) throw new Error("The approved path has changed");
 		return publish(jobs, config, signal);

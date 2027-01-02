@@ -24,7 +24,7 @@ export async function projectImage(repo: Repo): Promise<RuntimeImage> {
 	const current = (pinned && read<Prepared>(selection(repo, pinned))) || read<Prepared>(selection(repo));
 	if (!current) return { name: baseImage };
 	if (current.base !== baseImage || current.inputs !== (pinned ?? (await dependencyInputs(repo.root, repo.base)).key)) {
-		if (pinned) throw new Error("Snapshot dependencies differ from the Claude image. Use omni_image({action:\"build\",ref}) before launching.");
+		if (pinned) throw new Error("Snapshot dependencies differ from the Claude image. Use omni_image --action build for the active integration target or add --ref for a manual snapshot.");
 		throw new Error("Project dependencies or sandbox changed. Run /omni image build or /omni image reset before delegating.");
 	}
 	return current;

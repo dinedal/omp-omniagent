@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Snapshots } from "../src/dispatch";
+import { resolutionIds, Snapshots } from "../src/dispatch";
 import { imageHint } from "../src/images";
 
 const baseSha = "a".repeat(40), headSha = "b".repeat(40), treeSha = "c".repeat(40);
@@ -29,6 +29,15 @@ test("a normalized farm task recovers only its exact registered HEAD and tree, n
 	expect(() => refs.forTask("another", undefined, "", verify(headSha, treeSha))).toThrow("No registered snapshot");
 	refs.clear();
 	expect(() => choose(`Review\nOmni-Snapshot: ${ref}`)).toThrow("expired");
+});
+
+test("only explicit conflict directives select retained inputs and reject ambiguous text", () => {
+	const a = "a".repeat(16), b = "b".repeat(16);
+	expect(resolutionIds("Ordinary author", `Discuss Omni-Resolve: ${a}`)).toEqual([]);
+	expect(resolutionIds(`Resolver\nOmni-Resolve: ${b} ${a}`, `Omni-Resolve: ${b}\nResolve both.`)).toEqual([a, b]);
+	for (const bad of ["", "Writer", `${a},${b}`, `${a} ../foreign`]) {
+		expect(() => resolutionIds("", `Omni-Resolve: ${bad}\nRead inputs.`)).toThrow(/work IDs/);
+	}
 });
 
 test("Claude dependency guidance never suggests a bare build without a supported manifest set", () => {

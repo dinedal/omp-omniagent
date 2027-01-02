@@ -7,7 +7,7 @@ import type { Binding } from "./native";
 
 export interface Journal {
 	binding: Binding;
-	work?: { id: string; source: string; pinned?: boolean };
+	work?: { id: string; source: string; pinned?: boolean; targetId?: string };
 	// Never persist prompt text or tool payloads. The frontier is saved before dispatch.
 	pending?: { key: string; cursor?: string; inputId?: string };
 	cancelled?: { key: string; external?: string };

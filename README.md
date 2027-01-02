@@ -28,7 +28,7 @@ Use `omni-agy` for Gemini Neon Medium, `omni-claude` for Opus 5.6 Medium, or `om
 
 In OMP's shell, run `omni_transcript` with **no arguments** to list roles and launch examples, or `omni_transcript --agent Writer` for one worker. The JSON tool equivalents are `omni_transcript({})` and `omni_transcript({agent:"Writer"})`. Put the role and effort together in `tasks[].agent`, e.g. `omni-carbon:high`, not in separate model or effort fields. Use the task tool and `wait`, not a nested `omp -p`. A fresh worker sees **committed HEAD by default**. Use repository-relative paths. A Linux worker cannot see a Mac integration checkout.
 
-**Parallel work:** give each task a unique `name`. To continue with the same worker, wait for its result, check `omni_transcript({agent:"Writer"})`, then write to `agent://Writer`. Don't launch another task with the same role. If an older session lists a name twice, inspect each run by its work ID and match it to `history://Writer?detail=full` before sending a follow-up.
+**Parallel work:** give each task a unique `name`. Wait for its result, then write a follow-up to `agent://Writer`. Do not launch a replacement for a running assignment. Use `omni_transcript --agent Writer` when the result is unclear. If an older session lists a name twice, match its work ID to `history://Writer?detail=full` before sending a follow-up.
 
 **Effort limits:** OMP defaults to `task.capEffortAtParent: true`. With a medium parent, `omni-carbon:high` and `omni-fable:high` are rejected before the batch starts, not run at medium. Set `/effort high` on the parent **before spawning** for high workers. Existing workers keep their launch ceiling, including on `agent://Name/effort` and `agent://Name/model` writes. `/omni models` and `omni_transcript({})` list the levels available for new tasks. The plugin never changes your OMP policy.
 
@@ -49,7 +49,27 @@ If a follow-up shows **interrupted · no prompt sent**, startup failed before di
 - **Review first:** `/omni policy manual` before delegating, then `/omni diff <work-id>` and `/omni merge <work-id>`. The default `verified` policy can merge automatically after checks. `/omni scope <dir>` narrows the writable project path for Claude. The rest of the committed repository is readable and outbound internet is allowed. `/omni image build` prepares project dependencies, distinct from `/omni setup`.
 - **Disk usage:** After a successful Claude turn with no pending patch, OMP saves the guest home (including the native conversation) privately and deletes that worker’s VM disk. Follow-ups restore it automatically. `/omni status` shows saved checkpoints. Interrupted or unconfirmed turns, pending changes and failed or oversized checkpoints (over 64 MiB compressed) keep the original disk. Use `/omni gc --dry-run` to preview existing work across projects. Automatic GC still requires a pristine checkout, no live owner and seven days of inactivity. Avoid global container pruning: stopped VMs may contain the only copy of an interrupted session.
 
-## Delegate a pinned candidate
+## Review a batch away from your branch
+
+The bundled **farm** skill creates a dedicated integration worktree and coordinates authors, corrections and review. Run `/farm` or the full `/skill:farm` invocation:
+
+```text
+/farm implement the three changes above worker=omni-claude resolver=omni-agy delivery=local
+```
+
+`delivery=local` leaves the candidate uncommitted. `delivery=commit` stops after a reviewed local commit. **An explicit farm invocation defaults to commit and push** to the resolved destination after review, subject to your instructions and project rules. Selecting a target alone never commits or pushes.
+
+For the same isolation without the skill, run `/omni target create` in OMP, or have the coordinator run `omni_target --action create` once. Then use ordinary `task`, `wait` and `write agent://Name` calls. No manual refs, patches, refreshes or transcript polling.
+
+- The result gives the detached worktree `path` and `baseSha`. Default: committed HEAD. For another local commit use `/omni target create <full-sha>`. To use an existing **clean detached linked worktree** of this repository, use `/omni target set <absolute-path>` or `omni_target --action set --path <absolute-path>`. It must be outside the source checkout. Each target belongs to one OMP session. Repeating create reuses it.
+- Dirty source files stay private. Put intended inputs in the candidate **before** dispatch. Workers see the candidate's current files including nonignored new files and deletions, not the coordinator's index or a live mount. Keep secrets and scratch files elsewhere. `omni_image --action build` uses the candidate's dependency manifests while selected.
+- Each successful return is reconciled against the latest candidate, without committing or staging it. Review and run checks there, including new files. Send a correction to the idle original author; it sees a fresh candidate in the same native conversation. A message during a turn is steering, not a checkout replacement.
+- On a conflict, none of that return is applied. Give a **fresh** resolver the reported `Omni-Resolve: <work-id>` on its own task line. Space-separate IDs for one cluster. Only that worker gets the retained deltas as `.omni-conflicts/<work-id>.patch`; evidence is not delivered. Verify both sides. `omni_target --action status` lists the run and any held results.
+- `/omni target clear` or `omni_target --action clear` ends the selection without deleting the worktree or worker evidence. New tasks return to normal HEAD and merge policy. Keep the candidate path until delivery is safe; then remove that worktree with `git worktree remove <path>`. Never remove a worktree with undelivered work.
+
+The target affects Omni **tasks**, not the parent model or unrelated sessions. `/omni scope` still restricts writes and policy `never` prevents integration. Manual snapshot pins cannot be mixed with an active target. A missing or replaced target blocks the assignment rather than falling back to your branch.
+
+## Delegate a pinned candidate manually
 
 Call `omni_snapshot({baseSha:"<full local commit SHA>"})` to pin a commit. To include edits and new files, supply `snapshotPatch` too. A plain path is relative to **the Git root where OMP runs**, not a separate integration checkout. For no working-tree changes, use the private `git-dir:` form below. It also works when `.git` is a file.
 

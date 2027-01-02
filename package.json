@@ -1,12 +1,12 @@
 {
   "name": "omp-omniagent",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "type": "module",
   "description": "Delegate Oh My Pi tasks to Antigravity and sandboxed Claude Code through Omnigent",
   "license": "MIT",
   "repository": "github:dinedal/omp-omniagent",
   "keywords": ["omp-plugin", "omnigent", "antigravity", "claude-code"],
-  "files": ["index.ts", "src/*.ts", "src/*.py", "container"],
+  "files": ["index.ts", "src/*.ts", "src/*.py", "container", "skills/farm/SKILL.md", "commands/farm.md"],
   "omp": {
     "extensions": ["./index.ts"]
   },

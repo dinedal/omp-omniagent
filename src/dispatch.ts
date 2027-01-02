@@ -2,6 +2,21 @@ import type { PreparedSnapshot } from "./checkout";
 
 type Registered = PreparedSnapshot & { info: { ref: string } };
 
+// Resolution is deliberate: ordinary authors must not receive unrelated
+// evidence, and only the named conflicts can be closed by this return.
+export function resolutionIds(context: string, task: string) {
+	const ids: string[] = [];
+	for (const value of [context, task]) {
+		for (const [, line] of value.matchAll(/^[ \t]*Omni-Resolve:([^\r\n]*)/gim)) {
+			for (const id of line.trim().split(/\s+/)) {
+				if (!/^[a-f0-9]{16}$/.test(id)) throw new Error("Use Omni-Resolve: followed by space-separated conflict work IDs");
+				if (!ids.includes(id)) ids.push(id);
+			}
+		}
+	}
+	return ids.sort();
+}
+
 // OMP saves the normalized agent kind, not the original selector. Carry the
 // non-secret ref in the task too. No file path or patch travels with it.
 export function snapshotMarker(task: string) {

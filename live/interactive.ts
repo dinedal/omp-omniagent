@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { writeFileSync, readFileSync, existsSync, rmSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { dir, env, fixture, flags, trace } from "./omp";
 import { beginJob, finishJob, control } from "../src/jobs";
@@ -15,10 +15,19 @@ writeFileSync(join(one.path, "fixture"), "approved\n");
 writeFileSync(join(two.path, "fixture"), "drop\n");
 await finishJob(one.job, signal);
 await finishJob(two.job, signal);
+const linked = join(realpathSync(dir), "candidate with spaces");
+git("worktree", "add", "--quiet", "--detach", linked, "HEAD");
 const commands: [string, RegExp][] = [
 	["help", /\/omni resume Name\|work ID[\s\S]*gc --dry-run/], ["status", /Worktrees · manual · src/], [`diff ${one.job.id}`, /\+approved/],
 	["gc --dry-run", /dry run · all projects · 0 VM stops · 0 removals · 2 retained/],
 	["gc", /completed · all projects · 0 VM stops · 0 removals · 2 retained/],
+	["target create", /"active":true.*"path":.*omp-farm\./],
+	["target status", /"active":true.*"baseSha":/],
+	["target clear", /"active":false/],
+	[`target set ${linked}`, /"active":true.*candidate with spaces/],
+	["status", /Integration target · .*candidate with spaces/],
+	["target clear", /"active":false/],
+	["target", /"active":false/],
 	["transcript", /No omni-\* workers recorded.*history:\/\//],
 	["models", /OMP parent ceiling for new workers: low[\s\S]*omni-agy · Antigravity · Gemini Neon · default low · low\n[\s\S]*omni-claude · Claude Code · Opus 5.6 · default low · low\n[\s\S]*agent:\/\/Writer\/effort/],
 	["refresh", /omni-hydrogen · Antigravity · Gemini Hydrogen[\s\S]*omni-sonnet55 · Claude Code · Sonnet 5.5 \(pinned\)/],
@@ -42,7 +51,7 @@ const commands: [string, RegExp][] = [
 	["doctor", /omp-omniagent [\d.]+[\s\S]*Claude · Apple Container: image ready · Mac Claude Code subscription.*omp-omnigent-worker:.*\(Claude Code\).*omnigent \d.*uv \d/],
 ];
 const child = Bun.spawn(["omp", ...flags, "--mode", "rpc-ui", "--model", "omnigent/helium"], {
-	cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+	cwd, env: { ...env, TMPDIR: realpathSync(dir) }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
 });
 const stderr = new Response(child.stderr).text();
 let index = 0;
@@ -86,4 +95,6 @@ assert.ok(trace().some(row => row.event === "gc" && row.detail.includes("complet
 assert.equal(readFileSync(join(cwd, "src/fixture"), "utf8"), "approved\n");
 assert.equal(git("status", "--porcelain"), "");
 assert.ok(!existsSync(one.path) && !existsSync(two.path));
+assert.ok(existsSync(linked));
+rmSync(dir, { recursive: true, force: true });
 console.log(`PASS automatic startup GC and ${index} /omni UI commands · global preview/apply, diff, verify, merge, discard, cleanup, scope, policies and versioned doctor`);

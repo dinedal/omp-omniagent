@@ -19,9 +19,10 @@ import { sessionKind } from "./src/assignment";
 import { buildSandbox, checkContainer, sandboxVersions } from "./src/container";
 import { collect, gcSummary, scheduleGC } from "./src/gc";
 import { imageHint, manageImage } from "./src/images";
-import { snapshotMarker, Snapshots } from "./src/dispatch";
+import { resolutionIds, snapshotMarker, Snapshots } from "./src/dispatch";
+import { selectedTarget, type TargetRequest } from "./src/target";
 import manifest from "./package.json" with { type: "json" };
-import { control, snapshotReport, type Batch } from "./src/jobs";
+import { control, integrationTarget, snapshotReport, targetSnapshot, type Batch } from "./src/jobs";
 import { prepareSnapshot, type PreparedSnapshot } from "./src/checkout";
 import { skillReader } from "./src/skills";
 import { inspectRetained, refreshWorker, resumeWorker } from "./src/recovery";
@@ -44,6 +45,7 @@ interface Owner {
 	unwatch?(): void;
 	ui?: ExtensionContext["ui"];
 	file?: string;
+	session?: string;
 	transcripts?: Transcripts;
 	parent?: Owner;
 	agent?: string;
@@ -212,6 +214,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 		const file = ctx.sessionManager.getSessionFile();
 		if (owner.file !== file) owner.reviews.clear();
 		owner.file = file;
+		owner.session = ctx.sessionManager.getSessionId();
 		bindSkills(owner, ctx.skills);
 		if (ctx.agent.kind === "sub") {
 			owner.agent = ctx.agent.id;
@@ -264,7 +267,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 				if (!worker) {
 					const group = host.parent ?? host;
 					worker = new Worker(workspace, session, (event, detail) => report(host, session, event, detail), {
-						agent: host.agent, ...(kind === "main" ? host.launch : undefined), skill: host.skill,
+						agent: host.agent, coordinator: host.parent?.session, ...(kind === "main" ? host.launch : undefined), skill: host.skill,
 						transcripts: group.transcripts, rea: host.rea, readOnlyAgent: host.readOnlyAgent,
 						peer: id => [...owners.values()].some(site => site !== host && site.parent === group && site.agent === id),
 					});
@@ -335,7 +338,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 
 	// OMP reserves an agent ID per spawn. Only siblings explicitly routed through
 	// this provider share a verification gate; unrelated task tools are unchanged.
-	pi.on("tool_call", (event, ctx) => {
+	pi.on("tool_call", async (event, ctx) => {
 		const input = event.input as Record<string, unknown>;
 		if (event.toolName === "wait" && owner.reviews.size) {
 			const jobs = ctx.getAsyncJobSnapshot()?.running;
@@ -372,6 +375,8 @@ export default async function omnigent(pi: ExtensionAPI) {
 		const requests = new Map<number, Launch>();
 		const ceiling = spawnCeiling(ctx);
 		const context = typeof input.context === "string" ? input.context : "";
+		const session = snapshotSession(ctx);
+		const candidates = new Map<string, PreparedSnapshot | undefined>();
 		let count = 0;
 		let normalized: typeof tasks | undefined;
 		for (const [i, t] of tasks.entries()) {
@@ -382,23 +387,35 @@ export default async function omnigent(pi: ExtensionAPI) {
 				if (extra !== undefined) throw new Error("Use one @<ref> per Omni worker");
 				const launch: Launch = { call: event.toolCallId, choice };
 				requests.set(i, launch);
-				const snapshot = choice && snapshots.forTask(snapshotSession(ctx), ref, context, t.task ?? "");
+				let task = t.task;
+				if (typeof task !== "string" || !task.trim()) throw new Error("Supply a task for the Omni worker");
+				const pinned = choice && snapshots.forTask(session, ref, context, task);
+				const resolves = resolutionIds(context, task);
+				const group = resolves.join(" ");
+				if (session && !candidates.has(group)) {
+					// Freeze once per call (separate private inputs for conflict resolvers).
+					trustedWorkspace();
+					candidates.set(group, await targetSnapshot(ctx.cwd, session, resolves));
+				}
+				const candidate = candidates.get(group);
+				if (resolves.length && !candidate) throw new Error("Omni-Resolve needs an integration target on the coordinator");
+				if (candidate && (!choice || pinned)) throw new Error("An integration target is active. Use a direct omni-* agent without a manual pin or model override.");
+				const snapshot = candidate ?? pinned;
 				if (!snapshot) count++;
 				if (!choice) continue;
 				const role = choice.split(":")[0];
-				let task = t.task;
 				if (snapshot) {
 					launch.snapshot = snapshot;
-					if (typeof task !== "string" || !task.trim()) throw new Error("Supply a task for the pinned worker");
 					if (!snapshotMarker(task)) task += `\nOmni-Snapshot: ${snapshot.info.ref}`;
-					// A different worker name or a rewritten shared preamble does not
-					// make a second copy of an in-flight assignment independent.
-					launch.fingerprint = identity(role, snapshot.info.headSha, task);
-					for (const job of ctx.getAsyncJobSnapshot()?.running ?? []) {
-						const id = job.agentId ?? job.id;
-						if (job.type === "task" && owner.children.get(id)?.fingerprint === launch.fingerprint) {
-							throw new Error(`${id} is already running this assignment on @${snapshot.info.ref}. Use wait or omni_transcript --agent ${id}. Give independent workers distinct tasks.`);
-						}
+				}
+				// A different name (or another worker finishing in the meantime)
+				// does not make a second copy of a live assignment independent.
+				launch.fingerprint = candidate?.target ? identity(role, candidate.target.id, group, t.task) :
+					snapshot ? identity(role, snapshot.info.headSha, task) : identity(role, context, task);
+				for (const job of ctx.getAsyncJobSnapshot()?.running ?? []) {
+					const id = job.agentId ?? job.id;
+					if (job.type === "task" && owner.children.get(id)?.fingerprint === launch.fingerprint) {
+						throw new Error(`${id} is already running this assignment. Use wait or omni_transcript --agent ${id}. Give independent workers distinct tasks.`);
 					}
 				}
 				if (role !== t.agent || task !== t.task) {
@@ -473,8 +490,9 @@ export default async function omnigent(pi: ExtensionAPI) {
 				const launch = launches?.get(index);
 				if (launch) owner.children.set(id, launch);
 				const pin = launch?.snapshot?.info;
-				const requested = pin ? `requested ${launch?.choice}@${pin.ref} · head=${pin.headSha.slice(0, 12)} · tree=${pin.treeSha.slice(0, 12)}` :
-					"unpinned · committed HEAD";
+				const requested = pin && launch?.snapshot?.target ? `Integration target · ${launch.choice} · tree=${pin.treeSha.slice(0, 12)} · automatic return` :
+					pin ? `requested ${launch?.choice}@${pin.ref} · head=${pin.headSha.slice(0, 12)} · tree=${pin.treeSha.slice(0, 12)}` :
+						"unpinned · committed HEAD";
 				return `${id}: ${requested} · omni_transcript({agent:"${id}"}) · history://${id}?detail=full`;
 			});
 			return { content: [...event.content, { type: "text" as const, text: `\nNative activity and OMP conversation:\n${links.join("\n")}\n${workerHelp(workers[0].id)}` }] };
@@ -546,6 +564,28 @@ export default async function omnigent(pi: ExtensionAPI) {
 
 	// Coordinator tools are not exposed by the MCP bridge to sandboxed workers.
 	const { Type } = pi.typebox;
+	async function targetControl(ctx: ExtensionContext, args: TargetRequest) {
+		workerHistory(ctx);
+		if (args.action !== "status" && ctx.getAsyncJobSnapshot()?.running.some(job => job.type === "task")) {
+			throw new Error("Set or clear the integration target between assignments, not while tasks are running");
+		}
+		const details = await integrationTarget(ctx.cwd, ctx.sessionManager.getSessionId(), args);
+		const help = details.active ?
+			"Integration target. Delegate ordinary omni-* tasks without refs. Returns apply here uncommitted. Wait, review here, then write corrections to agent://Name. For conflicts, give a fresh resolver the reported Omni-Resolve: line." :
+			"Ordinary delegation uses committed HEAD and the repository merge policy. Clearing a target never deletes its files.";
+		return { content: [{ type: "text" as const, text: `${JSON.stringify(details)}\n${help}` }], details };
+	}
+
+	pi.registerTool({
+		name: "omni_target", label: "Omni integration worktree", approval: "exec",
+		description: "Coordinator only. Create a detached candidate for this OMP session or set a clean detached linked worktree in the same repository. Ordinary Omni tasks and follow-ups automatically see its current files and return edits there, not to your branch. Status lists jobs and conflicts. Clear only detaches; keep the path for review and delivery.",
+		parameters: Type.Object({
+			action: Type.Union([Type.Literal("create"), Type.Literal("set"), Type.Literal("status"), Type.Literal("clear")]),
+			baseSha: Type.Optional(Type.String({ description: "Create only. Full local commit ID; defaults to HEAD. Never includes dirty source files." })),
+			path: Type.Optional(Type.String({ description: "Set only. Absolute path to a clean detached linked checkout, outside your current checkout." })),
+		}),
+		async execute(_id, args, _signal, _update, ctx) { return targetControl(ctx, args); },
+	});
 	pi.registerTool({
 		name: "omni_snapshot", label: "Pin an Omni worker baseline", approval: "exec",
 		description: "Freeze a full commit SHA and/or repository-relative Git patch for new Omni workers. Never send patch text. Supply baseSha or snapshotPatch. Use the returned ref in tasks[].agent = omni-<name>[:effort]@<ref>. Pinned jobs export only worker changes; find workerPatch with omni_transcript({agent}).",
@@ -605,7 +645,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 	});
 	pi.registerTool({
 		name: "omni_image", label: "Claude project image", approval: "exec",
-		description: "Prepare Apple Container dependencies for Claude. Build uses committed root uv, requirements.txt, npm or Bun dependencies. Pass ref to build from an omni_snapshot baseline without changing the default image. No source checkout, credentials or host shell.",
+		description: "Prepare Claude dependencies from the active integration target or otherwise committed HEAD (root uv, requirements.txt, npm or Bun). Pass ref for an explicit omni_snapshot. No source checkout, credentials or host shell.",
 		parameters: Type.Object({
 			action: Type.Union([Type.Literal("status"), Type.Literal("build"), Type.Literal("reset")]),
 			ref: Type.Optional(Type.String({ description: "For build only: an omni_snapshot ref in this session." })),
@@ -613,15 +653,17 @@ export default async function omnigent(pi: ExtensionAPI) {
 		}),
 		async execute(_id, args, signal, _update, ctx) {
 			trustedWorkspace();
-			const prepared = args.ref === undefined ? undefined : snapshots.get(snapshotSession(ctx), args.ref);
+			const session = snapshotSession(ctx);
+			const prepared = args.ref !== undefined ? snapshots.get(session, args.ref) :
+				args.action === "build" && session ? await targetSnapshot(ctx.cwd, session) : undefined;
 			const text = await manageImage(ctx.cwd, args.action, args.setup?.trim(), signal ?? AbortSignal.timeout(620_000), prepared);
 			return { content: [{ type: "text", text }], details: {} };
 		},
 	});
 	pi.registerCommand("omni", {
-		description: "Omnigent fleet: setup, models, refresh, status, transcript, resume, diff, merge, discard, cleanup, gc, image, scope, verify, policy, usage, doctor, detach",
+		description: "Omnigent fleet: setup, models, refresh, status, target, transcript, resume, diff, merge, discard, cleanup, gc, image, scope, verify, policy, usage, doctor, detach",
 		getArgumentCompletions(prefix) {
-			const actions = ["status", "transcript", "resume ", "models", "refresh", "setup", "diff ", "merge ", "discard ", "cleanup", "gc --dry-run", "gc", "scope ", "verify ", "policy verified",
+			const actions = ["status", "target create", "target set ", "target status", "target clear", "transcript", "resume ", "models", "refresh", "setup", "diff ", "merge ", "discard ", "cleanup", "gc --dry-run", "gc", "scope ", "verify ", "policy verified",
 				"policy manual", "policy never", "image status", "image build", "image reset", "usage", "doctor", "detach", "help", ...roster.catalog.models.map(m => m.id)];
 			return actions.filter(name => name.startsWith(prefix)).map(value => ({ value, label: value }));
 		},
@@ -636,6 +678,7 @@ export default async function omnigent(pi: ExtensionAPI) {
 					"When available, omni-auto uses Neon then Opus 5.6 on confirmed Gemini exhaustion. No retry of submitted work.",
 					"Private Git checkouts. AGY runs on macOS in auto mode; declared read-only agents and side sessions use plan. Claude runs only in Apple Container. Review remaining approvals in the dashboard.",
 					"/omni status: work IDs and live sessions. /omni scope <dir>: narrow the writable path (. resets).",
+					"/omni target create [commit] | set <path> | status | clear: integrate ordinary Omni tasks in a dedicated detached worktree. Automatic snapshots and corrections. Review before delivery; clear leaves files.",
 					"omni_snapshot({baseSha,snapshotPatch,treeSha}) pins a candidate. Append @ref to the agent. Use omni_transcript for workerPatch. omni_refresh({agent,ref}) updates a finished author or pins an idle unchanged worker before IRC.",
 					"/omni transcript [Name|work ID] [before]: running and past native activity. Agent tool: omni_transcript({agent:\"Name\"}).",
 					"/omni transcript Name native [offset]: read a recovered AGY answer. Approval requests wake the parent; review in the linked terminal.",
@@ -651,6 +694,15 @@ export default async function omnigent(pi: ExtensionAPI) {
 					"/omni image build <sh command>: custom setup in /opt/omp/project (.venv, node_modules, bin). No credentials. Agents can use omni_image.",
 					"/omni usage: reported limits. /omni doctor: check routing. /omni detach: forget this binding only.",
 				].join("\n"));
+				return;
+			}
+			if (/^target(?:\s|$)/.test(action)) {
+				const [, op = "status", value] = /^target(?:\s+(\S+)(?:\s+(.+))?)?$/.exec(action)!;
+				if (op !== "status" && op !== "clear" && op !== "set" && op !== "create" || value && (op === "status" || op === "clear")) {
+					throw new Error("Use /omni target create [commit] | set <path> | status | clear");
+				}
+				const result = await targetControl(ctx, { action: op, baseSha: op === "create" ? value : undefined, path: op === "set" ? value : undefined });
+				ctx.ui.notify(result.content[0].text);
 				return;
 			}
 			if (action === "setup") {
@@ -699,7 +751,9 @@ export default async function omnigent(pi: ExtensionAPI) {
 			if (/^image(\s|$)/.test(action)) {
 				trustedWorkspace();
 				const [, operation = "status", setup] = action.match(/^image(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/)!;
-				ctx.ui.notify(await manageImage(ctx.cwd, operation, setup, AbortSignal.timeout(620_000)));
+				const session = snapshotSession(ctx);
+				const prepared = operation === "build" && session ? await targetSnapshot(ctx.cwd, session) : undefined;
+				ctx.ui.notify(await manageImage(ctx.cwd, operation, setup, AbortSignal.timeout(620_000), prepared));
 				return;
 			}
 			if (/^gc(\s|$)/.test(action)) {
@@ -756,7 +810,9 @@ export default async function omnigent(pi: ExtensionAPI) {
 				return `${agent ? `${agent}: ` : ""}${selected} · ${status}${unresolved ? " · unconfirmed" : ""} · observed: ${observed}${context}${url ? `\n${url}` : ""}`;
 			}));
 			const status = await control(ctx.cwd, "status", signal).catch(error => `No worktree status: ${error.message}`);
-			ctx.ui.notify([status, ...rows].join("\n"));
+			const session = snapshotSession(ctx);
+			const target = session && selectedTarget(ctx.cwd, session);
+			ctx.ui.notify([status, target && `Integration target · ${target.path} · /omni target status`, ...rows].filter(Boolean).join("\n"));
 		},
 	});
 }
